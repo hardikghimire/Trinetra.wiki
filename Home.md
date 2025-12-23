@@ -92,7 +92,7 @@ Table of contents
 
        - Controlled use only: Apply only on dedicated scanning host/isolated network
 
-       - Cleanup required: Remove rule after scanning: sudo iptables -D OUTPUT -p tcp --tcp-flags RST RST -j REJECT
+       - Cleanup required: Remove rule after scanning: sudo iptables -F && sudo iptables -X
 
        - Firewall compatibility: Translate to nftables if needed
 
