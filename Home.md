@@ -61,6 +61,7 @@ Table of contents
   - SYN (default), FIN, ACK, NULL, XMAS, WINDOW, MAIMON, CWR, ECE, URG, PSH.
   - Custom named scans: HANUMAN, KAKABHUSUNDI, GANESH, RAM, GARUD, JATAYU — each a combination of flags (see scan.hpp ScanInfo map).
 - Stateful mode:
+
          ```
          Client                           Server
            ------------- SYN ------------->
