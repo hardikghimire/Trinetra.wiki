@@ -70,7 +70,7 @@ Table of contents
                (Connection established)
            ------------- FIN -------------> 
            <------------ ACK -------------- 
-           <------------ FIN -------------- 
+           <------------ FIN/ACK ----------
            ------------- ACK -------------> 
 
                (Connection fully closed)
