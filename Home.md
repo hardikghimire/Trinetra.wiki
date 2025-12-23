@@ -24,10 +24,12 @@ Table of contents
    - TCP options & TFO cookie injection
 7. CLI / Options (complete list & semantics)
 8. Important data structures and types (full field-level explanations)
+9. File-by-file summary (what each file contains, key functions & symbols)
 10. Output formats & enrichment (Shodan/SecurityTrails integration)
 11. Concurrency, thread model & resource tracking
 12. Error handling, signals & emergency cleanup
 13. Performance tuning (all knobs) and recommended defaults
+14. Testing, debugging and capture tips
 15. Security, legal, and operational considerations
 16. Known limitations and recommended future work
 17. Appendix: example commands and typical workflows
@@ -58,34 +60,63 @@ Table of contents
 - Scan types:
   - SYN (default), FIN, ACK, NULL, XMAS, WINDOW, MAIMON, CWR, ECE, URG, PSH.
   - Custom named scans: HANUMAN, KAKABHUSUNDI, GANESH, RAM, GARUD, JATAYU — each a combination of flags (see scan.hpp ScanInfo map).
+- Stateful mode:
+  - `-G` state machine mode: complete TCP handshake & graceful close (4-way) instead of immediate RST.
+  Stateful handshake (-G)
 
-- State-machine handshake (-G):
-     When running Tripundra in the stateful / graceful handshake mode (-G), the scanner intentionally completes TCP handshakes (SYN → SYN/ACK → ACK) and        
-     performs graceful closes instead of immediately sending RSTs. Because Tripundra builds and injects raw TCP packets while the kernel TCP stack is   
-     still active, the local kernel may see the injected packets as unexpected and generate its own RSTs for those connections. Those kernel-generated   
-     outgoing RSTs will interfere with the scanner's state machine and can prematurely tear down connections the scanner is trying to observe or   
-     complete.To avoid this interference you must block the kernel's outgoing RST packets while using -G. The simplest supported workaround is an  
-     iptables rule that rejects outgoing RSTs, for example:sudo iptables -A OUTPUT -p tcp --tcp-flags RST RST -j REJECT
+Upon SYN-ACK for SYN scan when -G (graceful) is set:
 
-     - What this rule does ?
+send ACK to complete handshake
 
-        It prevents locally generated TCP RST packets from leaving the host, so the scanner's raw-injected ACK/FIN packets are not immediately countered   
-        by kernel RSTs.With that rule in place Tripundra can complete handshakes and close connections as intended, and the scanner's state machine (-G)  
-        will produce accurate "open"/"closed" behavior without kernel interference.
+optionally send FIN+ACK then respond to the final FIN to close gracefully
 
-     - Important cautions
+meant to behave like a legitimate TCP client and avoid generating RSTs that may be noisy
 
-         This is a system-wide change that affects all processes on the machine. Blocking outgoing RSTs can disrupt normal TCP behavior for other  
-         applications (connections may hang or behave strangely). Apply the rule only on a controlled test host or inside an isolated environment, and  
-         remove it immediately after the scan:Remove the rule: sudo iptables -D OUTPUT -p tcp --tcp-flags RST RST -j REJECTModern distributions may use 
-         nftables instead of iptables; translate the rule to your firewall framework if necessary.Root/CAP_NET_ADMIN privileges are required to modify  
-         firewall rules.
-     - Why this is a workaround and future work ?
+Important: Kernel RST Interference Consideration
 
-         The need for an iptables rule is a current workaround because Tripundra does not (yet) completely isolate raw-injected packets from the kernel 
-         TCP stack. In other words, the kernel may still observe and generate RSTs for the crafted traffic. We plan to improve this in future releases 
-         (for example by using techniques that fully bypass the kernel’s TCP stack for the targeted flows, or by integrating a finer-grained 
-         netfilter/NFQUEUE-based suppression) so that stateful operation will not require a global firewall change.
+When running Tripundra in stateful / graceful handshake mode (-G), the scanner intentionally completes TCP handshakes (SYN → SYN/ACK → ACK) and performs graceful connection closes instead of immediately sending RSTs. However, because Tripundra builds and injects raw TCP packets while the local kernel TCP stack remains active, the kernel may interpret these injected packets as unexpected or invalid and generate its own outgoing RST packets.
+
+These kernel-generated RSTs can interfere with the scanner's state machine, prematurely tearing down connections before the scanner can observe the intended behavior, leading to inaccurate port state classification (e.g., falsely reporting closed or filtered ports).
+
+Workaround: Block Outgoing RSTs with iptables
+
+To prevent kernel interference, you must temporarily block outgoing TCP RST packets from the scanning host. The simplest supported method is adding an iptables rule:
+
+sudo iptables -A OUTPUT -p tcp --tcp-flags RST RST -j REJECT
+
+What This Rule Does
+
+Drops all locally generated TCP RST packets before they leave the host.
+
+Allows Tripundra's raw-injected ACK/FIN packets to complete handshakes and graceful closes without interference.
+
+Ensures the -G mode behaves as intended, accurately reflecting open/closed port states.
+
+Important Cautions & Cleanup
+
+System-wide impact: This rule affects all processes on the machine. Blocking RSTs can cause other applications to hang or behave unexpectedly.
+
+Use only in controlled environments: Apply the rule only on a dedicated scanning host or isolated test network.
+
+Remove the rule immediately after scanning:
+
+sudo iptables -D OUTPUT -p tcp --tcp-flags RST RST -j REJECT
+
+Modern firewalls: If using nftables or other firewall frameworks, translate the rule accordingly.
+
+Privileges: Root or CAP_NET_ADMIN is required to modify firewall rules.
+
+Why This Is a Workaround & Future Plans
+Currently, Tripundra does not fully isolate raw-injected packets from the kernel's TCP stack. Future releases aim to integrate more elegant solutions, such as:
+
+Complete bypass of the kernel stack for targeted flows.
+
+Fine-grained RST suppression via NFQUEUE or eBPF.
+
+Automated, scoped firewall rule management within the tool itself.
+
+Until then, the iptables workaround is necessary for reliable stateful scanning.
+
 - ARP:
   - Send batched ARP requests on same-subnet targets using AF_PACKET and io_uring.
   - Receive ARP replies and map IP → MAC; vendor lookup via mac-vendor.txt.
@@ -536,8 +567,9 @@ Practical steps:
 Limitations:
 - IPv6 not supported — main/internal code assumes IPv4 (inet_pton AF_INET everywhere).
 - No built-in rate limiter or politeness settings beyond batch/uring sizes.
-- No service version detection.
-- No dynamic packet sending mechanism according to network condition.
+- No automated retries across threads for failed host resolution beyond immediate exits.
+- SecurityTrials / Shodan integrations have limited error handling for API rate limiting and may rely on jq in the environment.
+- The info.html manual is large and helpful but docs could be better integrated (split developer vs user docs).
 
 Recommended future work:
 - Add IPv6 support for raw sockets and packet building/parsing.
@@ -546,7 +578,6 @@ Recommended future work:
 - Implement structured logging and verbosity levels.
 - Add unit/integration tests and CI.
 - Add optional capability dropper (privilege separation) to reduce running as root.
-- Service version detection
 
 ---
 
@@ -575,7 +606,7 @@ Recommended future work:
 
 ---
 
-18 — Feature → Implementation mapping
+18 — Feature → Implementation mapping (quick reference)
 
 - io_uring send/recv → scan.cpp: send_tcp_packets(), receive_response(), send_arp_request(), receive_arp_reply()
 - PacketBufferPool → scan.cpp (PacketBufferPool class and thread_local buffers)
