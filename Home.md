@@ -63,7 +63,7 @@ Table of contents
 - Stateful mode:
   - `-G` state machine mode: complete TCP handshake & graceful close (4-way) instead of immediate RST.
   - Sends ACK to complete handshake after receiving SYN/ACK
-  - Optionally sends FIN+ACK and responds to final FIN for graceful closure
+  - Sends FIN+ACK and responds to final FIN for graceful closure
   - Behaves like legitimate TCP client to avoid generating noisy RSTs
 
     - Important: Kernel RST Interference
