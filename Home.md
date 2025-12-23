@@ -74,13 +74,9 @@ Table of contents
 
   - Important: Kernel RST Interference Consideration
 
-    When running Tripundra in stateful / graceful handshake mode (-G), the scanner intentionally completes TCP handshakes (SYN → SYN/ACK → ACK).  
-    and performs graceful connection closes instead of immediately sending RSTs. However, because Tripundra builds and injects raw TCP packets while. 
-    the local kernel TCP stack remains active, the kernel may interpret these injected packets as unexpected or invalid and generate its own outgoing. 
-    RST packets.
+    When running Tripundra in stateful / graceful handshake mode (-G), the scanner intentionally completes TCP handshakes (SYN → SYN/ACK → ACK) and performs graceful connection closes instead of immediately sending RSTs. However, because Tripundra builds and injects raw TCP packets while the local kernel TCP stack remains active, the kernel may interpret these injected packets as unexpected or invalid and generate its own outgoing RST packets.
 
-    These kernel-generated RSTs can interfere with the scanner's state machine, prematurely tearing down connections before the scanner can observe the   
-    intended behavior, leading to inaccurate port state classification (e.g., falsely reporting closed or filtered ports).
+These kernel-generated RSTs can interfere with the scanner's state machine, prematurely tearing down connections before the scanner can observe the intended behavior, leading to inaccurate port state classification (e.g., falsely reporting closed or filtered ports).
 
     Workaround: Block Outgoing RSTs with iptables
 
