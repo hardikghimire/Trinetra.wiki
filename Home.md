@@ -60,8 +60,7 @@ Table of contents
   - Custom named scans: HANUMAN, KAKABHUSUNDI, GANESH, RAM, GARUD, JATAYU — each a combination of flags (see scan.hpp ScanInfo map).
 
 - State-machine handshake (-G):
-
-     When running Tripundra in the stateful / graceful handshake mode (-G), the scanner intentionally completes TCP handshakes (SYN → SYN/ACK → ACK) and    
+     When running Tripundra in the stateful / graceful handshake mode (-G), the scanner intentionally completes TCP handshakes (SYN → SYN/ACK → ACK) and        
      performs graceful closes instead of immediately sending RSTs. Because Tripundra builds and injects raw TCP packets while the kernel TCP stack is   
      still active, the local kernel may see the injected packets as unexpected and generate its own RSTs for those connections. Those kernel-generated   
      outgoing RSTs will interfere with the scanner's state machine and can prematurely tear down connections the scanner is trying to observe or   
