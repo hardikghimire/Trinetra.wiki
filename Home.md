@@ -62,26 +62,19 @@ Table of contents
   - Custom named scans: HANUMAN, KAKABHUSUNDI, GANESH, RAM, GARUD, JATAYU — each a combination of flags (see scan.hpp ScanInfo map).
 - Stateful mode:
 
-         ```
+  
          Client                           Server
            ------------- SYN ------------->
- 
            <---------- SYN/ACK ------------ 
-
            ------------- ACK -------------> 
-
                (Connection established)
-
            ------------- FIN -------------> 
-
            <------------ ACK -------------- 
-
            <------------ FIN -------------- 
-
            ------------- ACK -------------> 
 
                (Connection fully closed)
-         ```
+        
 
   - `-G` state machine mode: complete TCP handshake & graceful close (4-way) instead of immediate RST.
   - Sends ACK to complete handshake after receiving SYN/ACK
