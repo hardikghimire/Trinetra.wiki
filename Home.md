@@ -62,63 +62,51 @@ Table of contents
   - Custom named scans: HANUMAN, KAKABHUSUNDI, GANESH, RAM, GARUD, JATAYU — each a combination of flags (see scan.hpp ScanInfo map).
 - Stateful mode:
   - `-G` state machine mode: complete TCP handshake & graceful close (4-way) instead of immediate RST.
-  Stateful handshake (-G)
+  - Sends ACK to complete handshake after receiving SYN/ACK
+  - Optionally sends FIN+ACK and responds to final FIN for graceful closure
+  - Behaves like legitimate TCP client to avoid generating noisy RSTs
 
-  - Upon SYN-ACK for SYN scan when -G (graceful) is set:
+    - Important: Kernel RST Interference
 
-  - send ACK to complete handshake
+       - Local kernel TCP stack may see raw-injected packets as unexpected
 
-  - optionally send FIN+ACK then respond to the final FIN to close gracefully
+       - Kernel generates outgoing RSTs that interfere with scanner's state machine
 
-  - meant to behave like a legitimate TCP client and avoid generating RSTs that may be noisy
+       - Causes premature connection teardown and inaccurate port classification
 
-  - Important: Kernel RST Interference Consideration
+    - Workaround: Block Outgoing RSTs
 
-    When running Tripundra in stateful / graceful handshake mode (-G), the scanner intentionally completes TCP handshakes (SYN → SYN/ACK → ACK) and
-    performs graceful connection closes instead of immediately sending RSTs. However, because Tripundra builds and injects raw TCP packets while the
-    local kernel TCP stack remains active, the kernel may interpret these injected packets as unexpected or invalid and generate its own outgoing RST
-    packets.
+       - Command: sudo iptables -A OUTPUT -p tcp --tcp-flags RST RST -j REJECT
 
-These kernel-generated RSTs can interfere with the scanner's state machine, prematurely tearing down connections before the scanner can observe the intended behavior, leading to inaccurate port state classification (e.g., falsely reporting closed or filtered ports).
+         - What it does:
 
-    Workaround: Block Outgoing RSTs with iptables
+           - Drops locally generated TCP RST packets before they leave host
 
-    To prevent kernel interference, you must temporarily block outgoing TCP RST packets from the scanning host. The simplest supported method is adding 
-    an iptables rule: sudo iptables -A OUTPUT -p tcp --tcp-flags RST RST -j REJECT
+           - Allows Tripundra's ACK/FIN packets to complete without interference
 
-- What This Rule Does
+           - Ensures accurate open/closed port detection in -G mode
 
-  - Drops all locally generated TCP RST packets before they leave the host.
+     - Important Cautions:
 
-  - Allows Tripundra's raw-injected ACK/FIN packets to complete handshakes and graceful closes without interference.
+       - System-wide impact: Affects all processes; can cause application hangs
 
-  - Ensures the -G mode behaves as intended, accurately reflecting open/closed port states.
+       - Controlled use only: Apply only on dedicated scanning host/isolated network
 
-  - Important Cautions & Cleanup
+       - Cleanup required: Remove rule after scanning: sudo iptables -D OUTPUT -p tcp --tcp-flags RST RST -j REJECT
 
-  - System-wide impact: This rule affects all processes on the machine. Blocking RSTs can cause other applications to hang or behave unexpectedly.
+       - Firewall compatibility: Translate to nftables if needed
 
-  - Use only in controlled environments: Apply the rule only on a dedicated scanning host or isolated test network.
+       - Privileges: Requires root or CAP_NET_ADMIN
 
-  - Remove the rule immediately after scanning:
+     - Future Plans:
 
-  - sudo iptables -D OUTPUT -p tcp --tcp-flags RST RST -j REJECT
+       - Complete kernel stack bypass for targeted flows
 
-  - Modern firewalls: If using nftables or other firewall frameworks, translate the rule accordingly.
+       - Fine-grained RST suppression via NFQUEUE/eBPF
 
-  - Privileges: Root or CAP_NET_ADMIN is required to modify firewall rules.
+       - Automated firewall rule management within tool
 
-    Why This Is a Workaround & Future Plans
-    Currently, Tripundra does not fully isolate raw-injected packets from the kernel's TCP stack. Future releases aim to integrate more elegant 
-    solutions, such as:
-
-      - Complete bypass of the kernel stack for targeted flows.
-
-      - Fine-grained RST suppression via NFQUEUE or eBPF.
-
-      - Automated, scoped firewall rule management within the tool itself.
-
-        Until then, the iptables workaround is necessary for reliable stateful scanning.
+       - Until then, iptables workaround is necessary for reliable stateful scanning
 
 - ARP:
   - Send batched ARP requests on same-subnet targets using AF_PACKET and io_uring.
