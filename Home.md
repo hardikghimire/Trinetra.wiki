@@ -24,12 +24,10 @@ Table of contents
    - TCP options & TFO cookie injection
 7. CLI / Options (complete list & semantics)
 8. Important data structures and types (full field-level explanations)
-9. File-by-file summary (what each file contains, key functions & symbols)
 10. Output formats & enrichment (Shodan/SecurityTrails integration)
 11. Concurrency, thread model & resource tracking
 12. Error handling, signals & emergency cleanup
 13. Performance tuning (all knobs) and recommended defaults
-14. Testing, debugging and capture tips
 15. Security, legal, and operational considerations
 16. Known limitations and recommended future work
 17. Appendix: example commands and typical workflows
@@ -512,9 +510,8 @@ Practical steps:
 Limitations:
 - IPv6 not supported — main/internal code assumes IPv4 (inet_pton AF_INET everywhere).
 - No built-in rate limiter or politeness settings beyond batch/uring sizes.
-- No automated retries across threads for failed host resolution beyond immediate exits.
-- SecurityTrials / Shodan integrations have limited error handling for API rate limiting and may rely on jq in the environment.
-- The info.html manual is large and helpful but docs could be better integrated (split developer vs user docs).
+- No service version detection.
+- No dynamic packet sending mechanism according to network condition.
 
 Recommended future work:
 - Add IPv6 support for raw sockets and packet building/parsing.
@@ -523,6 +520,7 @@ Recommended future work:
 - Implement structured logging and verbosity levels.
 - Add unit/integration tests and CI.
 - Add optional capability dropper (privilege separation) to reduce running as root.
+- Service version detection
 
 ---
 
@@ -551,7 +549,7 @@ Recommended future work:
 
 ---
 
-18 — Feature → Implementation mapping (quick reference)
+18 — Feature → Implementation mapping
 
 - io_uring send/recv → scan.cpp: send_tcp_packets(), receive_response(), send_arp_request(), receive_arp_reply()
 - PacketBufferPool → scan.cpp (PacketBufferPool class and thread_local buffers)
