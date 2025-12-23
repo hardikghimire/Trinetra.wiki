@@ -64,15 +64,15 @@ Table of contents
   - `-G` state machine mode: complete TCP handshake & graceful close (4-way) instead of immediate RST.
   Stateful handshake (-G)
 
-- Upon SYN-ACK for SYN scan when -G (graceful) is set:
+  - Upon SYN-ACK for SYN scan when -G (graceful) is set:
 
-- send ACK to complete handshake
+  - send ACK to complete handshake
 
-- optionally send FIN+ACK then respond to the final FIN to close gracefully
+  - optionally send FIN+ACK then respond to the final FIN to close gracefully
 
-- meant to behave like a legitimate TCP client and avoid generating RSTs that may be noisy
+  - meant to behave like a legitimate TCP client and avoid generating RSTs that may be noisy
 
-- Important: Kernel RST Interference Consideration
+  - Important: Kernel RST Interference Consideration
 
 When running Tripundra in stateful / graceful handshake mode (-G), the scanner intentionally completes TCP handshakes (SYN → SYN/ACK → ACK) and performs graceful connection closes instead of immediately sending RSTs. However, because Tripundra builds and injects raw TCP packets while the local kernel TCP stack remains active, the kernel may interpret these injected packets as unexpected or invalid and generate its own outgoing RST packets.
 
@@ -86,25 +86,25 @@ sudo iptables -A OUTPUT -p tcp --tcp-flags RST RST -j REJECT
 
 - What This Rule Does
 
-- Drops all locally generated TCP RST packets before they leave the host.
+  - Drops all locally generated TCP RST packets before they leave the host.
 
-- Allows Tripundra's raw-injected ACK/FIN packets to complete handshakes and graceful closes without interference.
+  - Allows Tripundra's raw-injected ACK/FIN packets to complete handshakes and graceful closes without interference.
 
-- Ensures the -G mode behaves as intended, accurately reflecting open/closed port states.
+  - Ensures the -G mode behaves as intended, accurately reflecting open/closed port states.
 
-- Important Cautions & Cleanup
+  - Important Cautions & Cleanup
 
-- System-wide impact: This rule affects all processes on the machine. Blocking RSTs can cause other applications to hang or behave unexpectedly.
+  - System-wide impact: This rule affects all processes on the machine. Blocking RSTs can cause other applications to hang or behave unexpectedly.
 
-- Use only in controlled environments: Apply the rule only on a dedicated scanning host or isolated test network.
+  - Use only in controlled environments: Apply the rule only on a dedicated scanning host or isolated test network.
 
-- Remove the rule immediately after scanning:
+  - Remove the rule immediately after scanning:
 
-- sudo iptables -D OUTPUT -p tcp --tcp-flags RST RST -j REJECT
+  - sudo iptables -D OUTPUT -p tcp --tcp-flags RST RST -j REJECT
 
-- Modern firewalls: If using nftables or other firewall frameworks, translate the rule accordingly.
+  - Modern firewalls: If using nftables or other firewall frameworks, translate the rule accordingly.
 
-- Privileges: Root or CAP_NET_ADMIN is required to modify firewall rules.
+  - Privileges: Root or CAP_NET_ADMIN is required to modify firewall rules.
 
 Why This Is a Workaround & Future Plans
 Currently, Tripundra does not fully isolate raw-injected packets from the kernel's TCP stack. Future releases aim to integrate more elegant solutions, such as:
