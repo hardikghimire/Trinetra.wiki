@@ -240,7 +240,7 @@ Important notes:
 6.6 Stateful handshake (-G)
 - Upon SYN-ACK for SYN scan when `-G` (graceful) is set:
   - send ACK to complete handshake
-  - optionally send FIN+ACK then respond to the final FIN to close gracefully
+  - send FIN+ACK then respond to the final FIN to close gracefully
   - meant to behave like a legitimate TCP client and avoid generating RSTs that may be noisy
 
 6.7 Checksum strategies
@@ -291,7 +291,6 @@ Parsed options (as implemented in main.cpp, option_handlers, scan_type_map):
   - Default: use ports.txt via read_ports_from_file("ports.txt")
 
 - Batch & concurrency:
-  - -t <threads> — number of threads (1..10)
   - -b <scan_batch>/<main_batch> — batching (scan batch / grouping batch). Example: -b 100/100
   - --send-uring <depth> — io_uring send queue depth values allowed: 2,4,6,8,16,32,64,128,256,512,1024,2048,4096
   - --rcv-uring <depth> — io_uring receive queue depth (same allowed set)
