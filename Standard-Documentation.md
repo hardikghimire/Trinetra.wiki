@@ -1475,121 +1475,28 @@ With cqe_seen():
 
 Visual Representation:
 
-            BEFORE PROCESSING:
-            Completion Queue: [CQE1][CQE2][CQE3][  ][  ][  ]
-                                ↑
-                            Next to read
+BEFORE PROCESSING:
+Completion Queue: [CQE1][CQE2][CQE3][  ][  ][  ]
+                     ↑
+                  Next to read
 
-            AFTER io_uring_wait_cqe():
-            You get: CQE1
-            Queue still: [CQE1][CQE2][CQE3][  ][  ][  ]
-                                ↑
-                            Still points to CQE1!
+AFTER io_uring_wait_cqe():
+You get: CQE1
+Queue still: [CQE1][CQE2][CQE3][  ][  ][  ]
+                     ↑
+                  Still points to CQE1!
 
-            AFTER io_uring_cqe_seen():
-            Queue now: [  ][CQE2][CQE3][  ][  ][  ]
-                              ↑
-                            Now points to CQE2!
+AFTER io_uring_cqe_seen():
+Queue now: [  ][CQE2][CQE3][  ][  ][  ]
+                  ↑
+               Now points to CQE2!
 
-            Without cqe_seen(): pointer stays at CQE1 forever.
-            With cqe_seen(): pointer moves to CQE2.
-
----
-
-12. io_uring_queue_exit()
-
-- Used to clean up and exit io_uring rings
-- Called in multiple locations for cleanup
-
-Before exit:                  After exit:
-┌─────────────────┐            ┌─────────────────┐
-│  Your Program   │            │  Your Program   │
-│                 │            │                 │
-│  [SQ] ← Shared  │            │  Normal Memory  │
-│  [CQ] → Memory  │            │  (No more SQ/CQ)│
-│                 │            │                 │
-│  ring_fd: 42    │───exit()─▶│   ring_fd: -1    │
-│                 │            │                 │
-└─────────────────┘            └─────────────────┘
-        │                           │
-        Shared with Kernel          No longer shared
+Without cqe_seen(): pointer stays at CQE1 forever.
+With cqe_seen(): pointer moves to CQE2.
 
 ---
 
-What is ring_fd (ring file descriptor)?
 
-- It is a notification path between user program and kernel
-- Example flow:
-  1. YOU: "Hey Kernel, do these 100 packets" → Submit to SQ
-  2. YOU: "Now I'll sleep until you're done" → sleep() or poll(ring_fd)
-  3. KERNEL: [Processes 100 packets...] → Finished!
-  4. KERNEL: Rings the ring_fd bell 🔔 (sends notification)
-  5. YOU: [Wakes up!] "Ah! ring_fd rang! Let me check results in CQ"
 
----
 
-What is polling?
-
-- It is a frequent checker used by the user program side
-- Example flow:
-  1. YOU: "Hey Kernel, do these 100 packets" → Submit to SQ
-  2. YOU: [Check CQ] "Done? No..."
-  3. YOU: [Check CQ in 1ms] "Done? No..."
-  4. YOU: [Check CQ in 1ms] "Done? YES!"
-  5. YOU: Process results
-- YOU never sleep, you constantly check
-- Faster than ring_fd notifications but wastes CPU
-
-[NOTE]
-- Scanners often use polling
-
----
-
-Cleanup Process
-
-- Step 1: Kernel marks ring as closed  
-  - No new operations accepted  
-  - Completes pending operations  
-
-- Step 2: Free shared memory  
-  - Unmaps the SQ/CQ ring buffers  
-  - Returns memory to system  
-
-- Step 3: Close special file  
-  - Closes the ring_fd file descriptor  
-
----
-
-Without cleanup (memory leak)
-
-- Thread 1: Creates ring (10MB) → Exits (10MB leaked!)
-- Thread 2: Creates ring (10MB) → Exits (10MB leaked!)
-- Thread 3: Creates ring (10MB) → Exits (10MB leaked!)
-- Scan 100 times → 1000MB leaked! 💥
-
-With cleanup (no memory leak)
-
-- Thread 1: Creates ring (10MB) → Exits → Frees (0MB)
-- Thread 2: Creates ring (10MB) → Exits → Frees (0MB)
-- Thread 3: Creates ring (10MB) → Exits → Frees (0MB)
-- Scan 100 times → Clean every time! ✅
-
----
-
-Memory Areas Freed
-
-Before io_uring_queue_exit():
-- Your Virtual Memory Space:
-  - Your Code & Data
-  - SQ Ring Buffer (64KB–4MB)
-  - CQ Ring Buffer (64KB–4MB)
-- Kernel Resources:
-  - ring_fd file descriptor
-  - Internal kernel structures
-  - Polling thread (if SQPOLL used)
-
-After io_uring_queue_exit():
-- Your Virtual Memory Space:
-  - Your Code & Data
-  - (SQ/CQ gone!)
 
