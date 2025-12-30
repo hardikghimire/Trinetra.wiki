@@ -58,6 +58,7 @@ High-level overview of the setup and flows:
     
     two ring buffer use shared memory between user and kernel where both can access it in same time
         SQ Ring: │__0__│__1__│__2__│__3__│... (Your + kernel To-Do List)
+
         CQ Ring: │__0__│__1__│__2__│__3__│... (Kernel's Done List)
 
     Found in receive_response() and thread_worker() functions
