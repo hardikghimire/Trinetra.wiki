@@ -1423,50 +1423,6 @@ Without `cqe_seen()` the head never advances and you will repeatedly see CQE1.
 
 ---
 
-11. io_uring_cqe_seen()
-
-- Marks a CQE as seen/consumed
-- Must be called after processing a completion
-
-[NOTE]
-- io_uring_cqe_seen(): "I have seen it, move to next."
-
----
-
-### IO_URING Queues
-
-- SQ (submit queue) → to-do list
-- CQ (completion queue) → done list
-
-Flow:
-- Kernel adds to CQ when a task completes  
-  [Kernel] → CQ: "Here's a completion!"
-- Application reads from CQ  
-  `io_uring_wait_cqe(ring, &cqe);`  // Get next completion
-- Application must mark it as seen  
-  `io_uring_cqe_seen(ring, cqe);`   // "I've processed this!"
-- Otherwise: next check returns the same completion again
-
-[NOTE]
-- `io_uring_cqe_seen()` is critical to prevent infinite re-processing of the same completion.
-
----
-
-### Example Loops
-
-**Without cqe_seen():**
-```c
-while (true) {
-    io_uring_wait_cqe(ring, &cqe);  // Get completion
-    process(cqe);                   // Process it
-    
-    // FORGOT: io_uring_cqe_seen(ring, cqe);
-    
-    // Next loop: Gets SAME completion!
-    // Processes SAME thing again!
-    // Infinite loop
-}
-
 
 
 
