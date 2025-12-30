@@ -1423,103 +1423,102 @@ Without `cqe_seen()` the head never advances and you will repeatedly see CQE1.
 
 ---
 
-# io_uring_queue_exit()
 
-    - Used to clean up and exit io_uring rings
-    - Called in multiple locations for cleanup
-                 ```
-                    Before exit:                  After exit:
-                    ┌─────────────────┐            ┌─────────────────┐
-                    │  Your Program   │            │  Your Program   │
-                    │                 │            │                 │
-                    │  [SQ] ← Shared  │            │  Normal Memory  │
-                    │  [CQ] → Memory  │            │  (No more SQ/CQ)│
-                    │                 │            │                 │
-                    │  ring_fd: 42    │───exit()─▶│   ring_fd: -1    │
-                    │                 │            │                 │
-                    └─────────────────┘            └─────────────────┘
-                            │                           │
-                            Shared with Kernel          No longer shared
-                ```
 
-                            ## what is ring_fd (ring File Discriptor) ?
-                                -> it is an notificaion path between user program and kernel
+12. io_uring_queue_exit()
 
-                                    1. YOU: "Hey Kernel, do these 100 packets" → Submit to SQ
-                                    2. YOU: "Now I'll sleep until you're done" → sleep() or poll(ring_fd)
-                                    3. KERNEL: [Processes 100 packets...] → Finished!
-                                    4. KERNEL: Rings the ring_fd BELL! 🔔 (Sends notification)
-                                    5. YOU: [Wakes up!] "Ah! ring_fd rang! Let me check results in CQ"
+- Used to clean up and exit io_uring rings
+- Called in multiple locations for cleanup
+      
+    Before exit:                  After exit:
+┌─────────────────┐            ┌─────────────────┐
+│  Your Program   │            │  Your Program   │
+│                 │            │                 │
+│  [SQ] ← Shared  │            │  Normal Memory  │
+│  [CQ] → Memory  │            │  (No more SQ/CQ)│
+│                 │            │                 │
+│  ring_fd: 42    │───exit()─▶│   ring_fd: -1    │
+│                 │            │                 │
+└─────────────────┘            └─────────────────┘
+        │                           │
+        Shared with Kernel          No longer shared
 
-                            
-                            ## what  is pooling ?
-                                -> it is task frequent checker used by user program side.
 
-                                    1. YOU: "Hey Kernel, do these 100 packets" → Submit to SQ
-                                    2. YOU: [Check CQ] "Done? No..." 
-                                    3. YOU: [Check CQ in 1ms] "Done? No..."
-                                    4. YOU: [Check CQ in 1ms] "Done? YES!"
-                                    5. YOU: Process results
-                                    → YOU never sleep! YOU constantly check!
+what is ring_fd (ring File Discriptor) ?
+- it is an notificaion path between user program and kernel
 
-                                -> due to checking frequently it is faster than (ring_fd) but waste cpu.
+1. YOU: "Hey Kernel, do these 100 packets" → Submit to SQ
+2. YOU: "Now I'll sleep until you're done" → sleep() or poll(ring_fd)
+3. KERNEL: [Processes 100 packets...] → Finished!
+4. KERNEL: Rings the ring_fd BELL! 🔔 (Sends notification)
+5. YOU: [Wakes up!] "Ah! ring_fd rang! Let me check results in CQ"
 
                             
-                            ## [NOTE]
-                                -> scanner use pooling
+what  is pooling ?
+- it is task frequent checker used by user program side.
+
+1. YOU: "Hey Kernel, do these 100 packets" → Submit to SQ
+2. YOU: [Check CQ] "Done? No..." 
+3. YOU: [Check CQ in 1ms] "Done? No..."
+4. YOU: [Check CQ in 1ms] "Done? YES!"
+5. YOU: Process results
+- YOU never sleep! YOU constantly check!
+- due to checking frequently it is faster than (ring_fd) but waste cpu.
+
+                            
+[NOTE]
+- scanner use pooling
                         
-    -> step 1 (clean up process)
-        -> kernel marks ring as closed.
-        -> no new operations accepted.
-        -> completes pending operations.
+- step 1 (clean up process)
+- kernel marks ring as closed.
+- no new operations accepted.
+- completes pending operations.
     
-    -> step 2 (free shared memory)
-        -> unmaps the SQ/CQ ring buffers.
-        -> return memory to system.
+- step 2 (free shared memory)
+- unmaps the SQ/CQ ring buffers.
+- return memory to system.
 
-    -> step 3 (close special file)
-        -> closes the ring_fd file descriptor.
+- step 3 (close special file)
+- closes the ring_fd file descriptor.
 
-    ## Without cleanup (memory leak)
-        Thread 1: Creates ring (10MB) → Exits (10MB leaked!)
-        Thread 2: Creates ring (10MB) → Exits (10MB leaked!)
-        Thread 3: Creates ring (10MB) → Exits (10MB leaked!)
-        Scan 100 times → 1000MB LEAKED! 💥
+Without cleanup (memory leak)
+- Thread 1: Creates ring (10MB) → Exits (10MB leaked!)
+- Thread 2: Creates ring (10MB) → Exits (10MB leaked!)
+- Thread 3: Creates ring (10MB) → Exits (10MB leaked!)
+- Scan 100 times → 1000MB LEAKED! 💥
 
-    ## With cleanup (no memory leak)
-        Thread 1: Creates ring (10MB) → Exits → Frees (0MB)
-        Thread 2: Creates ring (10MB) → Exits → Frees (0MB)
-        Thread 3: Creates ring (10MB) → Exits → Frees (0MB)
-        Scan 100 times → Clean every time! ✅
+With cleanup (no memory leak)
+- Thread 1: Creates ring (10MB) → Exits → Frees (0MB)
+- Thread 2: Creates ring (10MB) → Exits → Frees (0MB)
+- Thread 3: Creates ring (10MB) → Exits → Frees (0MB)
+- Scan 100 times → Clean every time! ✅
 
-    ## Memory areas freed
-        ```
-            ┌─────────────────────────────────────┐
-            │ Before io_uring_queue_exit():       │
-            │                                     │
-            │ Your Virtual Memory Space:          │
-            │ ┌─────────────────────────────────┐ │
-            │ │ Your Code & Data                │ │
-            │ ├─────────────────────────────────┤ │
-            │ │ SQ Ring Buffer                  │ │ ← 64KB-4MB
-            │ │ (Submission Queue)              │ │
-            │ ├─────────────────────────────────┤ │
-            │ │ CQ Ring Buffer                  │ │ ← 64KB-4MB  
-            │ │ (Completion Queue)              │ │
-            │ └─────────────────────────────────┘ │
-            │                                     │
-            │ Kernel Resources:                   │
-            │ • ring_fd file descriptor           │
-            │ • Internal kernel structures        │
-            │ • Polling thread (if SQPOLL used)   │
-            │                                     │
-            │ After io_uring_queue_exit():        │
-            │ ┌─────────────────────────────────┐ │
-            │ │ Your Code & Data                │ │
-            │ │ (SQ/CQ GONE!)                   │ │
-            │ └─────────────────────────────────┘ │
-            └─────────────────────────────────────┘
-        ```
+Memory areas freed
 
+┌─────────────────────────────────────┐
+│ Before io_uring_queue_exit():       │
+│                                     │
+│ Your Virtual Memory Space:          │
+│ ┌─────────────────────────────────┐ │
+│ │ Your Code & Data                │ │
+│ ├─────────────────────────────────┤ │
+│ │ SQ Ring Buffer                  │ │ ← 64KB-4MB
+│ │ (Submission Queue)              │ │
+│ ├─────────────────────────────────┤ │
+| │ CQ Ring Buffer                  │ │ ← 64KB-4MB  
+│ │ (Completion Queue)              │ │
+│ └─────────────────────────────────┘ │
+│                                     │
+│ Kernel Resources:                   │
+│ • ring_fd file descriptor           │
+│ • Internal kernel structures        │
+│ • Polling thread (if SQPOLL used)   │
+│                                     │
+│ After io_uring_queue_exit():        │
+│ ┌─────────────────────────────────┐ │
+│ │ Your Code & Data                │ │
+│ │ (SQ/CQ GONE!)                   │ │
+│ └─────────────────────────────────┘ │
+└─────────────────────────────────────┘
 
 
