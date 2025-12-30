@@ -164,14 +164,17 @@ Summary:
 - This call is fundamental when building packet send/receive operations with io_uring because it gives you a slot to describe the operation without immediately invoking the kernel.
 
 Analogy — "Empty forms rack":
+``
 ┌────────────┬────────────┬────────────┬────────────┐
 │ Form Slot 0│ Form Slot 1│ Form Slot 2│ Form Slot 3│
 │ [  EMPTY  ]│ [  EMPTY  ]│ [  EMPTY  ]│ [  EMPTY  ]│
 └────────────┴────────────┴────────────┴────────────┘
                 ↑
 io_uring_get_sqe() hands you this pointer — "Fill Form Slot 1"
+```
 
 After you fill the SQE(s):
+```
 ┌─────────────────────────────────┬─────────────────────────────────┐
 │ Slot 0:                         │ Slot 1:                         │
 │ Operation: SEND                 │ Operation: SEND                 │
@@ -179,6 +182,7 @@ After you fill the SQE(s):
 │ Packet: TCP SYN                 │ Packet: TCP SYN                 │
 │ Buffer: 0x7f8a1b2c3d            │ Buffer: 0x7f8a1b2c4e            │
 └─────────────────────────────────┴─────────────────────────────────┘
+```
 
 Key points:
 - io_uring_get_sqe() itself does not execute the operation; it gives you an SQE to populate.
