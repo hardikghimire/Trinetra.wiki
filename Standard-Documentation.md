@@ -704,11 +704,7 @@ That allows the scanner to stop promptly and free resources.
 
 ---
 
-# io_uring_peek_cqe() — System-level reference
-
-A concise, GitHub-friendly reference for `io_uring_peek_cqe()` used in a high-performance scanner. Covers non-blocking completion checks, polling patterns, return codes, multi-ring handling, and performance implications.
-
----
+# io_uring_peek_cqe()
 
 ## 1. What `io_uring_peek_cqe()` does
 
@@ -899,7 +895,7 @@ Benefits:
 
 ---
 
-# io_uring_wait_cqe_timeout() — System-level reference
+# io_uring_wait_cqe_timeout()
 
 ## 1. What `io_uring_wait_cqe_timeout()` does
 
@@ -1099,7 +1095,7 @@ Characteristics:
 
 ---
 
-# io_uring_cqe_get_data() — System-level reference
+# io_uring_cqe_get_data() 
 
 ## 1. What `io_uring_cqe_get_data()` does
 
@@ -1281,11 +1277,7 @@ Example:
 
 ---
 
-# io_uring_cqe_seen() — System-level reference
-
-A compact, GitHub-friendly reference for `io_uring_cqe_seen()` explaining why it's required, how it advances the CQ head, safe usage patterns, and common pitfalls.
-
----
+# io_uring_cqe_seen()
 
 ## 1. What `io_uring_cqe_seen()` does
 
