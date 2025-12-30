@@ -1423,15 +1423,15 @@ Without `cqe_seen()` the head never advances and you will repeatedly see CQE1.
 
 ---
 
-11. io_uring_cqe_seen()
+## 11. io_uring_cqe_seen()
 
 - Marks a CQE as seen/consumed
 - Called after processing a completion
 
-[NOTE]:
+## [NOTE]:
 - io_uring_cqe_seen(): "I have seen it, move to next."
 
-IO_URING two queues:
+## IO_URING two queues:
 
 - SQ (submit queue) -> to do list
 - CQ (completion queue) -> done list
@@ -1447,7 +1447,7 @@ IO_URING two queues:
 
         // Otherwise: Next time you check, SAME completion!
 
-[NOTE]:
+## [NOTE]:
 - io_uring_cqe_seen() is critical to prevent infinite processing of the same completion.
 
 Without cqe_seen():
