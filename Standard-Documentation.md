@@ -1425,8 +1425,8 @@ Without `cqe_seen()` the head never advances and you will repeatedly see CQE1.
 
 # io_uring_queue_exit()
 
-- Used to clean up and exit io_uring rings
-- Called in multiple locations for cleanup
+ - Used to clean up and exit io_uring rings
+ - Called in multiple locations for cleanup
 
 ```      
     Before exit:                  After exit:
