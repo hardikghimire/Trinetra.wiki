@@ -83,3 +83,39 @@
                         │  │ flows ↑        │    │ • Release resources   │   │
                         │  └────────────────┘    └───────────────────────┘   │
                         └────────────────────────────────────────────────────┘
+
+---
+
+
+## 1. What `io_uring_queue_init()` does
+
+`io_uring_queue_init()` sets up two ring buffers in user-space memory that are shared with the kernel:
+
+- SQ (Submission Queue): written by the user (requests / “to-do”).
+- CQ (Completion Queue): written by the kernel (responses / “done”).
+
+Before:
+- Every I/O requires a slow system call to communicate with the kernel.
+
+After `io_uring_queue_init()`:
+- The user and kernel share memory pages for SQ and CQ.
+- Most interactions become fast (no system call per I/O), implemented as ring-buffer reads/writes similar to a shared notebook.
+
+ASCII diagram (conceptual):
+
+Before:
+```
+┌─────────┐
+│  You    │ (User)
+│ (User)  │ <-- system calls --> Kernel
+│         │
+└─────────┘
+```
+
+After `io_uring_queue_init()`:
+```
+┌─────────┐    ╔══════════╗
+│  You    │ <--║  Kernel  ║
+│ (User)  │    ║          ║
+│ [SQ]    │────║[SQ Head] ║
+│ [CQ]   
