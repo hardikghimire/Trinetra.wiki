@@ -1105,4 +1105,170 @@ Characteristics:
 
 ---
 
+# io_uring_cqe_get_data() — System-level reference
+
+A concise, GitHub-friendly reference for `io_uring_cqe_get_data()` and how it is used in a high-performance scanner to associate and reclaim buffers for send/receive operations.
+
+---
+
+## 1. What `io_uring_cqe_get_data()` does
+
+- Returns the user-supplied pointer (user_data) that was attached to the SQE when it was prepared.
+- Lets the application recover the exact buffer or context associated with a completed operation.
+- Eliminates ambiguity about which buffer belongs to which completion → prevents leaks and simplifies resource management.
+
+Prototype (conceptual):
+```c
+void *io_uring_cqe_get_data(struct io_uring_cqe *cqe);
+```
+
+Return semantics:
+- Returns the same pointer previously stored via `io_uring_sqe_set_data(sqe, ptr)` (or similar).
+- Use it to reclaim buffers, free context, or look up per-request state.
+
+---
+
+## 2. Why this matters for a scanner
+
+Without attaching user data:
+- You may send thousands of packets and lose track of which buffer corresponds to which completion.
+- Leads to memory leaks or expensive global lookup schemes.
+
+With `io_uring_cqe_get_data()`:
+- Tag each SQE with the buffer pointer or a small context structure.
+- On completion, recover the exact pointer and return it to the pool immediately.
+
+Example workflow (high level):
+```c
+// Prepare send
+char *buf = pool.acquire();
+build_packet(buf, ...);
+io_uring_sqe_set_data(sqe, buf);
+io_uring_submit(ring);
+
+// Later, on completion
+struct io_uring_cqe *cqe;
+io_uring_wait_cqe(ring, &cqe);
+char *completed_buf = io_uring_cqe_get_data(cqe);
+pool.release(completed_buf);
+io_uring_cqe_seen(ring, cqe);
+```
+
+---
+
+## 3. Typical scanner usage pattern
+
+- Allocate or acquire a buffer from a pool.
+- Build packet into buffer.
+- Attach buffer pointer to SQE via `io_uring_sqe_set_data()`.
+- Submit SQE(s).
+- On completion, call `io_uring_cqe_get_data()` to get the buffer pointer.
+- Release the buffer back to the pool.
+
+This maps 1:1 between operations and buffers with zero ambiguity.
+
+---
+
+## 4. Minimal context struct (recommended)
+
+Often you want more than a pointer — include a tiny context struct with whatever metadata you need:
+
+```c
+struct send_ctx {
+    char *buf;
+    uint16_t port;
+    uint32_t seq_id;
+    // ... other small fields
+};
+
+struct send_ctx *ctx = pool_ctx.acquire();
+ctx->buf = pool_buf.acquire();
+build_packet(ctx->buf, ...);
+io_uring_sqe_set_data(sqe, ctx);
+
+// On completion:
+struct io_uring_cqe *cqe;
+io_uring_wait_cqe(ring, &cqe);
+struct send_ctx *done = io_uring_cqe_get_data(cqe);
+pool_buf.release(done->buf);
+pool_ctx.release(done);
+io_uring_cqe_seen(ring, cqe);
+```
+
+Advantages:
+- Single allocation for per-request state.
+- Avoids expensive global maps keyed by sequence numbers or addresses.
+- Cleaner and faster cleanup.
+
+---
+
+## 5. Conceptual kernel/kernel-user flow
+
+- SQE: you set `sqe->user_data = your_ptr`.
+- Kernel copies `sqe->user_data` to the CQE when the request completes.
+- `io_uring_cqe_get_data(cqe)` returns that same pointer to userland.
+
+Visual:
+```
+Prepare SQE:   [SQE.user_data = ptrA]  [SQE.user_data = ptrB]
+Kernel sends:  (uses buffers)
+Completions:   [CQE.user_data = ptrA]  [CQE.user_data = ptrB]
+Consume:       io_uring_cqe_get_data -> ptrA / ptrB
+```
+
+---
+
+## 6. Performance benefits
+
+- Memory efficiency:
+  - Reuse a small pool of buffers (e.g., 1000) for tens or hundreds of thousands of packets.
+  - Avoids per-packet malloc/free overhead.
+
+- CPU efficiency:
+  - Minimal bookkeeping on completion — read pointer, release buffer.
+  - No expensive map lookups or synchronized structures if per-request context is contained in the pointer.
+
+Example:
+- Without pooling + user_data: 100k packets → 100k malloc/free operations (slow).
+- With pooling + user_data: 100k packets → 1k buffers reused many times (fast).
+
+---
+
+## 7. Safety and best practices
+
+- Ensure the pointer you attach remains valid until the completion arrives. Never attach stack addresses that go out of scope.
+- If using contexts allocated from a pool, ensure proper lifetime and reentrancy (e.g., do not reuse until after `io_uring_cqe_get_data()` + `io_uring_cqe_seen()`).
+- Consider small struct contexts for extra metadata rather than bare pointers — reduces the need for external tables.
+- Check `cqe->res` for per-request success/failure before releasing resources. If `cqe->res` indicates an error, handle it appropriately (log, retry, release).
+- Always call `io_uring_cqe_seen()` after processing to advance the CQ head.
+
+---
+
+## 8. Common pitfalls
+
+- Attaching pointers to objects that may be freed before completion → use pools or heap allocations with controlled lifetime.
+- Forgetting to release the buffer after completion → memory leak.
+- Storing large objects in `user_data` directly (size is limited on some APIs); instead, store a pointer to a context.
+- Assuming ordering between SQEs and CQEs — completions may arrive out of order; rely on `user_data` to find the corresponding context.
+
+---
+
+## 9. Quick checklist before using user_data with SQEs
+
+- [ ] Use `io_uring_sqe_set_data()` to attach a valid pointer or context.
+- [ ] Ensure the attached pointer remains valid until completion.
+- [ ] Check `cqe->res` on completion before assuming success.
+- [ ] Call `io_uring_cqe_get_data(cqe)` to retrieve pointer and reclaim resources.
+- [ ] Call `io_uring_cqe_seen()` after processing the CQE.
+- [ ] Prefer pooling contexts/buffers for efficiency and predictable lifetimes.
+
+---
+
+## 10. Summary
+
+`io_uring_cqe_get_data()` is a simple but essential utility for efficient, safe, and low-overhead request lifecycle management in high-rate network scanners. It provides a direct and reliable way to associate per-request state with completions, enabling buffer reuse and avoiding expensive global state management.
+
+---
+
+
 
