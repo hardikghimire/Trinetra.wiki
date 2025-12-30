@@ -103,19 +103,20 @@ After `io_uring_queue_init()`:
 
 ASCII diagram (conceptual):
 
-Before:
-```
-┌─────────┐
-│  You    │ (User)
-│ (User)  │ <-- system calls --> Kernel
-│         │
-└─────────┘
-```
+    Used to initialize io_uring ring buffers (SQ and CQ) for further execution
 
-After `io_uring_queue_init()`:
-```
-┌─────────┐    ╔══════════╗
-│  You    │ <--║  Kernel  ║
-│ (User)  │    ║          ║
-│ [SQ]    │────║[SQ Head] ║
-│ [CQ]   
+        BEFORE:           AFTER io_uring_queue_init():
+        ┌─────────┐       ┌─────────┐    ╔══════════╗
+        │  You    │       │  You    │    ║  Kernel  ║
+        │ (User)  │ <───> │ (User)  │    ║          ║
+        │         │       │         │    ║          ║
+        │ Memory  │       │ [SQ]    │────║[SQ Head] ║
+        │         │       │ [CQ]    │<───║[CQ Tail] ║
+        └─────────┘       └─────────┘    ╚══════════╝
+            │                  │              │
+            Slow:              │              │
+            System Calls       │              │
+            Every Time!        Fast:          │
+                            Shared Memory!    │
+                            (Like a           │
+                            Notebook)         │
