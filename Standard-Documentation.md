@@ -1468,13 +1468,13 @@ It is task frequent checker used by user program side.
   - Thread 1: Creates ring (10MB) → Exits (10MB leaked!)
   - Thread 2: Creates ring (10MB) → Exits (10MB leaked!)
   - Thread 3: Creates ring (10MB) → Exits (10MB leaked!)
-  - Scan 100 times → 1000MB LEAKED! 💥
+  - Scan 100 times → 1000MB LEAKED! 
 
 ## With cleanup (no memory leak):
   - Thread 1: Creates ring (10MB) → Exits → Frees (0MB)
   - Thread 2: Creates ring (10MB) → Exits → Frees (0MB)
   - Thread 3: Creates ring (10MB) → Exits → Frees (0MB)
-  - Scan 100 times → Clean every time! ✅
+  - Scan 100 times → Clean every time! 
 
 ## Memory areas freed
 ```
