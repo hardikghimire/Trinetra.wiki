@@ -1456,14 +1456,14 @@ Without `cqe_seen()` the head never advances and you will repeatedly see CQE1.
 ## what  is pooling ?
  - it is task frequent checker used by user program side.
 
-  ## Analogy:
-   - YOU: "Hey Kernel, do these 100 packets" → Submit to SQ
-   - YOU: [Check CQ] "Done? No..." 
-   - YOU: [Check CQ in 1ms] "Done? No..."
-   - YOU: [Check CQ in 1ms] "Done? YES!"
-   - YOU: Process results
-   - YOU never sleep! YOU constantly check!
-   - due to checking frequently it is faster than (ring_fd) but waste cpu.
+      ## Analogy:
+        - YOU: "Hey Kernel, do these 100 packets" → Submit to SQ
+        - YOU: [Check CQ] "Done? No..." 
+        - YOU: [Check CQ in 1ms] "Done? No..."
+        - YOU: [Check CQ in 1ms] "Done? YES!"
+        - YOU: Process results
+        - YOU never sleep! YOU constantly check!
+        - due to checking frequently it is faster than (ring_fd) but waste cpu.
 
                             
 ## [NOTE]:
