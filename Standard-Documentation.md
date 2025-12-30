@@ -1423,13 +1423,12 @@ Without `cqe_seen()` the head never advances and you will repeatedly see CQE1.
 
 ---
 
-
-
-12. io_uring_queue_exit()
+# io_uring_queue_exit()
 
 - Used to clean up and exit io_uring rings
 - Called in multiple locations for cleanup
-      
+
+```      
     Before exit:                  After exit:
 ┌─────────────────┐            ┌─────────────────┐
 │  Your Program   │            │  Your Program   │
@@ -1442,31 +1441,31 @@ Without `cqe_seen()` the head never advances and you will repeatedly see CQE1.
 └─────────────────┘            └─────────────────┘
         │                           │
         Shared with Kernel          No longer shared
+```
 
-
-what is ring_fd (ring File Discriptor) ?
+## what is ring_fd (ring File Discriptor) ?
 - it is an notificaion path between user program and kernel
 
-1. YOU: "Hey Kernel, do these 100 packets" → Submit to SQ
-2. YOU: "Now I'll sleep until you're done" → sleep() or poll(ring_fd)
-3. KERNEL: [Processes 100 packets...] → Finished!
-4. KERNEL: Rings the ring_fd BELL! 🔔 (Sends notification)
-5. YOU: [Wakes up!] "Ah! ring_fd rang! Let me check results in CQ"
+- YOU: "Hey Kernel, do these 100 packets" → Submit to SQ
+- YOU: "Now I'll sleep until you're done" → sleep() or poll(ring_fd)
+- KERNEL: [Processes 100 packets...] → Finished!
+- KERNEL: Rings the ring_fd BELL! 🔔 (Sends notification)
+- YOU: [Wakes up!] "Ah! ring_fd rang! Let me check results in CQ"
 
                             
-what  is pooling ?
+## what  is pooling ?
 - it is task frequent checker used by user program side.
 
-1. YOU: "Hey Kernel, do these 100 packets" → Submit to SQ
-2. YOU: [Check CQ] "Done? No..." 
-3. YOU: [Check CQ in 1ms] "Done? No..."
-4. YOU: [Check CQ in 1ms] "Done? YES!"
-5. YOU: Process results
+- YOU: "Hey Kernel, do these 100 packets" → Submit to SQ
+- YOU: [Check CQ] "Done? No..." 
+- YOU: [Check CQ in 1ms] "Done? No..."
+- YOU: [Check CQ in 1ms] "Done? YES!"
+- YOU: Process results
 - YOU never sleep! YOU constantly check!
 - due to checking frequently it is faster than (ring_fd) but waste cpu.
 
                             
-[NOTE]
+## [NOTE]
 - scanner use pooling
                         
 - step 1 (clean up process)
@@ -1481,13 +1480,13 @@ what  is pooling ?
 - step 3 (close special file)
 - closes the ring_fd file descriptor.
 
-Without cleanup (memory leak)
+## Without cleanup (memory leak)
 - Thread 1: Creates ring (10MB) → Exits (10MB leaked!)
 - Thread 2: Creates ring (10MB) → Exits (10MB leaked!)
 - Thread 3: Creates ring (10MB) → Exits (10MB leaked!)
 - Scan 100 times → 1000MB LEAKED! 💥
 
-With cleanup (no memory leak)
+## With cleanup (no memory leak)
 - Thread 1: Creates ring (10MB) → Exits → Frees (0MB)
 - Thread 2: Creates ring (10MB) → Exits → Frees (0MB)
 - Thread 3: Creates ring (10MB) → Exits → Frees (0MB)
