@@ -154,3 +154,100 @@ Final notes
 - io_uring moves many operations from syscall-heavy paths into shared-memory coordination, making high-throughput I/O (or packet submission) much faster.
 - Choose queue_depth according to workload: larger for higher concurrency, but bounded to reasonable defaults (here: min 32, max 128).
 
+2. io_uring_get_sqe()
+
+    -> It is an empty form to fill the SQ ring buffer to send packet.
+    -> Gets a submission queue entry (SQE) from the ring.
+    -> Used extensively in packet sending and receiving functions.
+
+    SQ Ring Buffer (Empty Forms Rack):
+    ┌────────────┬────────────┬────────────┬────────────┐
+    │ Form Slot 0│ Form Slot 1│ Form Slot 2│ Form Slot 3│
+    │ [  EMPTY  ]│ [  EMPTY  ]│ [  EMPTY  ]│ [  EMPTY  ]│
+    └────────────┴────────────┴────────────┴────────────┘
+                ↑
+                io_uring_get_sqe() gives you this pointer
+                "Here, fill out Form Slot 1"
+
+    SQ Ring Buffer (After filling):
+    ┌─────────────────────────────────┬─────────────────────────────────┐
+    │ Slot 0:                         │ Slot 1:                         │
+    │ Operation: SEND                 │ Operation: SEND                 │
+    │ To: 192.168.1.1:80              │ To: 192.168.1.1:443             │
+    │ Packet: TCP SYN                 │ Packet: TCP SYN                 │
+    │ Buffer: 0x7f8a1b2c3d            │ Buffer: 0x7f8a1b2c4e            │
+    └─────────────────────────────────┴─────────────────────────────────┘
+            ↑                                    ↑
+            scanner filled this!                  scanner filled this!
+
+    What does io_uring_get_sqe mean?
+        -> It is an empty "form rack" containing slots to fill operations.
+        -> The scanner can add many slots (e.g., 64) containing operations at once.
+
+    Without io_uring (traditional / old way):
+        1. "Kernel, send to port 80" → Wait → Done
+        2. "Kernel, send to port 443" → Wait → Done
+        3. "Kernel, send to port 22" → Wait → Done
+        ... repeat for each packet ...
+
+    With io_uring (batching / scanner way):
+        1. Fill slots 0-63 with 64 packets (via repeated io_uring_get_sqe + prep)
+        2. "Kernel, send ALL these 64 packets!" → ONE wait → ALL done!
+
+3. io_uring_prep_sendmsg()
+
+    -> Prepares an SQE for a sendmsg operation.
+    -> It is micro-batching: how many packets to prepare and send per io_uring submit.
+
+    Terminology
+    - Macro-batch: the overall scan batch (example: scan 70/100 ports).
+    - Micro-batch: number of packets prepared per io_uring submit (example: prep_sendmsg = 16).
+
+    Example: PORT SCAN BATCH (MACRO) = 70 ports
+
+    ┌────────────────────────────────────────────────────┐
+    │           PORT SCAN BATCH (MACRO) = 70 ports       │
+    ├────────────────────────────────────────────────────┤
+    │    Contains MULTIPLE io_uring batches:             │
+    │                                                    │
+    │    IO_URING BATCH 1 (MICRO): 16 packets            │
+    │    ┌─────────────────────────────────────────────┐ │
+    │    │ prep_sendmsg() × 16 → submit()              │ │
+    │    │ Send ports: 1-16                            │ │
+    │    └─────────────────────────────────────────────┘ │
+    │                                                    │
+    │    IO_URING BATCH 2 (MICRO): 16 packets            │
+    │    ┌─────────────────────────────────────────────┐ │
+    │    │ prep_sendmsg() × 16 → submit()              │ │
+    │    │ Send ports: 17-32                           │ │
+    │    └─────────────────────────────────────────────┘ │
+    │                                                    │
+    │    IO_URING BATCH 3 (MICRO): 16 packets            │
+    │    ┌─────────────────────────────────────────────┐ │
+    │    │ prep_sendmsg() × 16 → submit()              │ │
+    │    │ Send ports: 33-48                           │ │
+    │    └─────────────────────────────────────────────┘ │
+    │                                                    │
+    │    IO_URING BATCH 4 (MICRO): 16 packets            │
+    │    ┌─────────────────────────────────────────────┐ │
+    │    │ prep_sendmsg() × 16 → submit()              │ │
+    │    │ Send ports: 49-64                           │ │
+    │    └─────────────────────────────────────────────┘ │
+    │                                                    │
+    │    IO_URING BATCH 5 (MICRO): 6 packets             │
+    │    ┌─────────────────────────────────────────────┐ │
+    │    │ prep_sendmsg() × 6 → submit()               │ │
+    │    │ Send ports: 65-70 (last 6)                  │ │
+    │    └─────────────────────────────────────────────┘ │
+    └────────────────────────────────────────────────────┘
+
+    Calculation:
+        - 70 ports ÷ 16 per io_uring batch = 4.375 batches → round up = 5 io_uring_submit() calls
+        - So: scanning 70 ports requires 5 io_uring submit operations
+        - Each io_uring submit sends up to 16 packets (except the last batch)
+
+    Notes:
+        -> You can think of prep_sendmsg (micro-batch) as a nested batch inside a macro batch.
+        -> The macro batch size (e.g., 70 ports) is a limiter for how many ports to scan at once.
+        -> Adjust micro-batch size (prep_sendmsg count per submit) to tune throughput vs. latency.
+
