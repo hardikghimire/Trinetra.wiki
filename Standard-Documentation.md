@@ -160,20 +160,22 @@ Author: hardikghimire
 Date: 2025-12-30
 
 Summary:
-- io_uring_get_sqe() returns a pointer to an empty submission queue entry (SQE) in the submission ring. Think of each SQE as a blank form you fill out to tell the kernel what I/O operation to perform (e.g., send a packet).
-- This call is fundamental when building packet send/receive operations with io_uring because it gives you a slot to describe the operation without immediately invoking the kernel.
+- `io_uring_get_sqe()` returns a pointer to an empty submission queue entry (SQE) in the submission ring. Treat each SQE like a blank form you fill to describe a kernel I/O operation (e.g., send a packet).
+- The call itself does not execute the operation; it only gives you a slot to populate. After filling multiple SQEs you submit them together for batch execution.
 
 Analogy — "Empty forms rack":
-``
+
+```
 ┌────────────┬────────────┬────────────┬────────────┐
 │ Form Slot 0│ Form Slot 1│ Form Slot 2│ Form Slot 3│
 │ [  EMPTY  ]│ [  EMPTY  ]│ [  EMPTY  ]│ [  EMPTY  ]│
 └────────────┴────────────┴────────────┴────────────┘
-                ↑
+            ↑
 io_uring_get_sqe() hands you this pointer — "Fill Form Slot 1"
 ```
 
-After you fill the SQE(s):
+After filling some SQEs:
+
 ```
 ┌─────────────────────────────────┬─────────────────────────────────┐
 │ Slot 0:                         │ Slot 1:                         │
@@ -182,34 +184,32 @@ After you fill the SQE(s):
 │ Packet: TCP SYN                 │ Packet: TCP SYN                 │
 │ Buffer: 0x7f8a1b2c3d            │ Buffer: 0x7f8a1b2c4e            │
 └─────────────────────────────────┴─────────────────────────────────┘
+            ↑                                    ↑
+            scanner filled this!                  scanner filled this!
 ```
 
-Key points:
-- io_uring_get_sqe() itself does not execute the operation; it gives you an SQE to populate.
-- A program (e.g., a port scanner) can obtain many SQEs, populate them, then submit them in bulk to the kernel.
-- Commonly a scanner will reserve many slots (typical ring sizes can be tens to hundreds), allowing many operations to be prepared before a single submission.
-
-Why this matters (contrast with traditional I/O):
-- Traditional (sync) approach:
-  1. Request: "Kernel, send to port 80" → wait for completion → next request
-  2. Request: "Kernel, send to port 443" → wait → next
-  ...repeat for each packet...
-- io_uring approach:
-  1. Fill many SQEs (e.g., slots 0–63) with packet send operations
-  2. Submit the whole batch once — the kernel processes them with far fewer context switches and waits
-- Result: greatly reduced syscall/latency overhead and much higher throughput for many small operations.
+Why it matters (contrast with traditional I/O):
+- Traditional synchronous approach:
+  1. "Kernel, send to port 80" → wait for completion → next request
+  2. "Kernel, send to port 443" → wait → next
+  ...and so on for each packet.
+- `io_uring` approach:
+  1. Obtain and fill many SQEs (e.g., slots 0–63)
+  2. Submit the whole batch once — kernel processes multiple operations with fewer syscalls/context switches
+- Result: much higher throughput and lower syscall overhead for many small operations (e.g., network scanners).
 
 3. io_uring_prep_sendmsg()
 
 What it does:
-- io_uring_prep_sendmsg() fills an SQE with the parameters needed for a sendmsg()–style send operation.
-- When used repeatedly it enables micro-batching: you prepare multiple sendmsg SQEs and then submit them together.
+- `io_uring_prep_sendmsg()` populates an SQE with sendmsg-like parameters. When called repeatedly it enables micro-batching: prepare multiple sends, then submit them together.
 
-Batching terminology:
-- Macro-batch: the overall task size you want to complete at once (example: scan 70 ports).
-- Micro-batch: how many SQEs you prepare and submit in a single io_uring_submit() (example: 16 per submit using prep_sendmsg).
+Batching terms:
+- Macro-batch: the overall logical set of work (example: scan 70 ports).
+- Micro-batch: how many SQEs you prepare per `io_uring_submit()` (example: 16).
 
-Example: scanning 70 ports with a micro-batch size of 16
+Example — scanning 70 ports with micro-batch size 16:
+
+```
 ┌────────────────────────────────────────────────────┐
 │           PORT SCAN BATCH (MACRO) = 70 ports       │
 ├────────────────────────────────────────────────────┤
@@ -228,22 +228,16 @@ Example: scanning 70 ports with a micro-batch size of 16
 │    IO_URING BATCH 5 (MICRO): 6 packets             │
 │    prep_sendmsg() × 6  → submit() → ports 65–70    │
 └────────────────────────────────────────────────────┘
+```
 
-Calculation:
-- 70 ports ÷ 16 per micro-batch = 4.375 → round up to 5 submissions
-- So scanning 70 ports with a micro-batch size of 16 requires 5 io_uring_submit() calls
-- Each submit delivers up to 16 send operations to the kernel; the last submit contains the remainder
-
-Practical notes and tuning:
-- The micro-batch size (e.g., 16) is a tuning knob: larger micro-batches reduce syscall overhead but increase the number of in-flight operations and possibly latency for individual results.
-- The macro-batch (e.g., 70 ports) sets the scope of the scan you want to attempt in one logical pass; you can break larger scans into multiple macro-batches if you need to limit memory or rate.
-- Using io_uring effectively removes much of the per-operation overhead you’d have with traditional syscalls, making it especially useful for workloads that issue many small network operations (scanners, proxies, high-performance servers).
+Calculation and notes:
+- 70 ports ÷ 16 per micro-batch = 4.375 → round up to 5 `io_uring_submit()` calls.
+- Each submit delivers up to 16 send operations; the final submit contains the remainder.
+- Tuning:
+  - Increase micro-batch size to lower syscall overhead and increase throughput (at the cost of more in-flight ops and possibly higher per-operation latency).
+  - Use macro-batches to bound memory and rate; split very large scans into multiple macro-batches if needed.
+- `io_uring` is especially useful for workloads that issue many small network operations (scanners, proxies, high-performance servers) because it minimizes per-operation overhead.
 
 Included user info:
-- This document was prepared for/by GitHub user: hardikghimire
+- Prepared for/by GitHub user: hardikghimire
 - Date: 2025-12-30
-
-If you'd like, I can:
-- Convert this into a README-style Markdown file,
-- Add code examples (C or Rust) showing how to call io_uring_get_sqe() and io_uring_prep_sendmsg(), or
-- Suggest tuning parameters for different workloads.
