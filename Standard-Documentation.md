@@ -1476,6 +1476,7 @@ With cqe_seen():
 Visual Representation:
 
 BEFORE PROCESSING:
+```
 Completion Queue: [CQE1][CQE2][CQE3][  ][  ][  ]
                      ↑
                   Next to read
@@ -1493,7 +1494,7 @@ Queue now: [  ][CQE2][CQE3][  ][  ][  ]
 
 Without cqe_seen(): pointer stays at CQE1 forever.
 With cqe_seen(): pointer moves to CQE2.
-
+```
 ---
 
 
