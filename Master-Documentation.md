@@ -34,10 +34,10 @@
                                          │                 │
                                          ▼                 ▼
                         ┌─────────────────────────────────────────────────────┐
-                        │         KERNEL PROCESSES BOTH REQUESTS             │
-                        │  • SEND: Transmits packets to network              │
-                        │  • RECEIVE: Waits for incoming packets             │
-                        │  → Stores results in COMPLETION QUEUE (CQ)         │
+                        │         KERNEL PROCESSES BOTH REQUESTS              │
+                        │  • SEND: Transmits packets to network               │
+                        │  • RECEIVE: Waits for incoming packets              │
+                        │  → Stores results in COMPLETION QUEUE (CQ)          │
                         └─────────────────────────────────────────────────────┘
                                          │                 │
                         ┌────────────────▼─────────────────▼─────────────────┐
