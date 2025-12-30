@@ -435,284 +435,278 @@ for (int i = 0; i < 1000; i++) {
 // When completions arrive, there's no reliable way to know which buffer belongs to which CQE.
 // Result: 1000 buffers may be leaked.
 ```
+# io_uring submit() — System-level reference
+
+A concise, GitHub-friendly reference for how `io_uring_submit()` is used in a high-performance scanner (TCP / ARP), covering the submit lifecycle, batching strategy, error handling, timeouts, and cleanup.
 
 ---
 
-Notes / best practices
-- Always attach user_data when managing per-request buffers or metadata.
-- Batch send operations when possible (e.g., ARP in groups) to amortize syscall cost (`io_uring_submit()` once per batch).
-- Use a single receive SQE (or a small set of receive SQEs) to collect replies from many send threads; route/dispatch completions in user-space.
-- Keep timeouts and receive-window sizes tuned (example ARP receive timeout: 1500 ms).
+## 1. What `io_uring_submit()` does
 
-. io_uring_submit()
+- Submits one or more prepared SQEs (submission queue entries) to the kernel for processing.
+- Typically called after preparing several SQEs in userspace so the kernel can process them in a batch.
+- Returns immediately (userland is asynchronous); completions are reported later on the CQ (completion queue).
 
-Overview
---------
-io_uring_submit() is the syscall that notifies the kernel to read and process all SQEs (Submission Queue Entries) that the application filled in userspace. Use it after preparing one or more SQEs. The submit call batches many requests into a single syscall, drastically reducing system-call and context-switch overhead compared to calling sendto()/sendmsg() repeatedly.
+High-level flow:
+1. User fills SQEs in the SQ ring (userspace writes).
+2. Call `io_uring_submit(ring)` (single syscall).
+3. Kernel reads all filled SQEs, starts processing them, and clears SQ slots.
+4. Kernel processes requests in background and writes results to the CQ when done.
 
-Behavior (high level)
----------------------
-- Before submit:
-  - SQ (Submission Queue) holds user-filled SQEs in userspace memory.
-  - Kernel is not aware of these SQEs until submit is called.
+---
 
-- After submit:
-  - The SQ slots are logically emptied (kernel has read them).
-  - Kernel processes the requests asynchronously and writes completions to the CQ (Completion Queue).
+## 2. Batching examples (scanner use-cases)
 
-Sequence (conceptual)
----------------------
-```text
-1. Scanner: Ring the doorbell! (syscall)
-                   ↓
-2. Kernel: "Ah! User rang the bell, let me check SQ..."
-                   ↓
-3. Kernel: Reads ALL filled forms from SQ (batch!)
-                   ↓
-4. Kernel: Starts processing ALL requests
-                   ↓
-5. Scanner: Returns immediately (async!)
-                   ↓
-6. Kernel: Processes in background...
-                   ↓
-7. Kernel: Writes results to CQ when done
-Batching examples
-TCP scanning (example): fill 16 send SQEs, then submit once
-
-C
-// Fill 16 send forms in userspace
+TCP scanning (example: batch of 16):
+```c
+// Fill 16 send forms
 for (int i = 0; i < 16; i++) {
     io_uring_prep_sendmsg(...);  // memory write to SQE
 }
-// One syscall for 16 packets
-io_uring_submit(ring);
-ARP scanning (example): fill 64 ARP send SQEs, then submit once
+io_uring_submit(send_ring);  // ONE syscall for 16 packets
+```
 
-C
-// Fill 64 send forms in userspace
+ARP scanning (example: batch of 64):
+```c
+// Fill 64 ARP send forms
 for (int i = 0; i < 64; i++) {
     io_uring_prep_sendto(...);  // memory write to SQE
 }
-// One syscall for 64 ARP requests
-io_uring_submit(ring);
-Performance comparison
-Traditional:
+io_uring_submit(arp_ring);  // ONE syscall for 64 ARP requests
+```
 
-1000 * sendto() => 1000 syscalls, 1000 context switches
-io_uring submit batching:
-
-1000 packets / 16 per submit => 63 syscalls and context switches
-Example scanning loop (micro-batching)
-
-C
-// Scan 1000 ports with nested batching
-for (int batch = 0; batch < 1000; batch += 70) {
-    // Within each 70-port batch:
+Practical scanner loop for 1000 ports (illustrative):
+```c
+for (int start = 0; start < 1000; start += 70) {
     for (int micro_batch = 0; micro_batch < 70; micro_batch += 16) {
-        // Fill 16 send forms
-        for (int i = 0; i < 16; i++) {
-            io_uring_prep_sendmsg(...);  // memory write
-        }
-        io_uring_submit(send_ring);     // syscall for sends
+        // Fill and submit 16 send SQEs
+        for (int i = 0; i < 16; i++)
+            io_uring_prep_sendmsg(...);
+        io_uring_submit(send_ring);  // syscall
 
-        // Also submit receive SQEs
-        for (int i = 0; i < 16; i++) {
-            io_uring_prep_recvmsg(...);  // memory write
-        }
-        io_uring_submit(recv_ring);     // syscall for recvs
+        // Also submit receives
+        for (int i = 0; i < 16; i++)
+            io_uring_prep_recvmsg(...);
+        io_uring_submit(recv_ring);  // another syscall
     }
 }
-Before vs After submit (ASCII diagrams)
-Before submit: all SQEs are in userspace (kernel doesn't see them)
+```
 
-Text
-RAM:
-┌─────────────────────────────────────┐
-│ SQ Slot 0: "Send to port 80"        │  ← scanner filled
-│ SQ Slot 1: "Send to port 443"       │  ← scanner filled
-│ ...                                 │
-│ SQ Slot 15: "Send to port 22"       │  ← scanner filled
-└─────────────────────────────────────┘
-Kernel: Does not see anything yet!
-After submit: kernel read and is processing them
+Performance comparison:
+- Traditional: 1000 `sendto()` calls → 1000 syscalls + 1000 context switches.
+- `io_uring` batching: 1000 packets / 16 per submit ≈ 63 submits → 63 syscalls + 63 context switches.
 
-Text
-RAM:
-┌─────────────────────────────────────┐
-│ SQ Slot 0: [EMPTY]                  │  ← Kernel read it!
-│ SQ Slot 1: [EMPTY]                  │  ← Kernel read it!
-│ ...                                 │
-│ SQ Slot 15: [EMPTY]                 │  ← Kernel read it!
-└─────────────────────────────────────┘
-Kernel: Now processing 16 packets!
-Pattern
-Fill -> Submit -> Fill -> Submit -> Check completions / handle timeouts / cleanup
+---
 
-Error handling and robustness
-Immediately check submit return value
-C
+## 3. Before / After submit (visual)
+
+Before `submit()` (userspace only):
+```
+SQ Ring:
+[ Form1 ][ Form2 ] ... [ Form16 ]   // Kernel not aware yet
+```
+
+After `submit()` (kernel reads and clears SQEs):
+```
+SQ Ring:
+[ EMPTY ][ EMPTY ] ... [ EMPTY ]    // Kernel has consumed them
+Kernel: Now processing 16 requests
+```
+
+Pattern: Fill → Submit → Fill → Submit → Check completions...
+
+---
+
+## 4. Error handling & robustness
+
+Always check the return value of `io_uring_submit()` immediately.
+
+Example:
+```c
 int submitted = io_uring_submit(ring);
 if (submitted < 0) {
-    std::cerr << "io_uring_submit failed: " << strerror(errno) << "\n";
-    // Stop or recover
+    fprintf(stderr, "io_uring_submit failed: %s\n", strerror(errno));
+    // handle error (cleanup / break / retry)
 }
-Separate example for send ring
+```
 
-C
-int submitted = io_uring_submit(send_ring);
-if (submitted < 0) {
-    std::cerr << "io_uring_submit failed for send batch: " << strerror(errno) << "\n";
-    // Clean up and break
-}
-Handle SQ full by freeing space via processing completions
-Choose batch sizes so you don't overflow SQ:
-IO_URING_BATCH = 16 for TCP
-BATCH_SIZE = 64 for ARP
-Initialize queue_depth according to needs:
-C
-queue_depth = std::min<size_t>(128, std::max<size_t>(32, ports.size() / 4));
-If SQ becomes full, poll/peek CQEs to free space:
-C
+Key handling strategies:
+
+- Prevent issues (proactive)
+  - Use safe batch sizes (e.g. `IO_URING_BATCH = 16` for TCP, `BATCH_SIZE = 64` for ARP).
+  - Initialize queue depth according to needs:
+    ```c
+    queue_depth = std::min<size_t>(128,
+                     std::max<size_t>(32, ports.size() / 4));
+    ```
+  - Check termination flag before submitting.
+
+- Detect issues (reactive)
+  - Inspect `submit()` return value immediately.
+  - Monitor timeouts (2–5 seconds, depending on ARP or TCP).
+  - Track number submitted versus number completed.
+
+- Recover from issues (robust)
+  - On failures, release any pre-allocated buffers to avoid leaks.
+  - Process completions to free SQ space if SQ is full.
+  - Clean up partial operations and try to continue scanning if possible.
+  - Emergency cleanup on crash (drain CQEs, exit queue).
+
+- Report issues (informative)
+  - Log clear error messages using `strerror(errno)`.
+  - Log timeout warnings when waiting excessively for completions.
+
+---
+
+## 5. Handling "SQ full" and partial submits
+
+If the SQ becomes full, you must process completions to free space before submitting more.
+
+Pattern:
+```c
+int submitted = io_uring_submit(ring);
+if (submitted < 0) { /* handle error */ }
+
 int batch_completed = 0;
 struct io_uring_cqe *cqe;
 while (batch_completed < submitted && !terminate_flag) {
-    if (io_uring_peek_cqe(send_ring, &cqe) == 0) {
-        // process cqe...
-        io_uring_cqe_seen(send_ring, cqe);  // free CQ slot
+    if (io_uring_peek_cqe(ring, &cqe) == 0) {
+        // process completion
+        io_uring_cqe_seen(ring, cqe);
         batch_completed++;
-        // freeing CQ may indirectly free SQ space for next submit
     }
+    // optionally sleep / yield to avoid busy loop
 }
-Timeout handling for stuck submits
-ARP timeout (example 2s)
-C++
+```
+
+If only a subset of `submitted` completes within a timeout, handle the partial results:
+- Log how many completed vs submitted.
+- Release buffers for the incomplete ones.
+- Decide whether to retry or continue.
+
+---
+
+## 6. Timeout handling
+
+ARP timeout example (2s):
+```c
 auto start = std::chrono::steady_clock::now();
 int processed = 0;
-const int MAX_WAIT_MS = 2000; // 2 second timeout
+const int MAX_WAIT_MS = 2000;
+
 while (processed < submitted && !terminate_flag) {
     auto now = std::chrono::steady_clock::now();
     auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - start);
     if (elapsed.count() > MAX_WAIT_MS) {
-        std::cerr << "send_arp_request: Timeout waiting for send completions\n";
+        fprintf(stderr, "send_arp_request: Timeout waiting for send completions\n");
         break;
     }
-    // Check for completions...
+    // check for completions...
 }
-TCP timeout (example 5s)
-C++
+```
+
+TCP timeout example (5s):
+```c
 auto batch_start_time = std::chrono::steady_clock::now();
+int batch_completed = 0;
+
 while (batch_completed < submitted && !terminate_flag) {
-    auto current_time = std::chrono::steady_clock::now();
-    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        current_time - batch_start_time).count();
-    if (elapsed_ms > 5000) { // 5 second timeout
-        std::cerr << "Timeout waiting for send completions\n";
-        // Clean up unfinished packets to avoid leaks
-        for (int i = batch_completed; i < submitted; ++i) {
+    auto now = std::chrono::steady_clock::now();
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - batch_start_time).count();
+    if (elapsed_ms > 5000) {
+        fprintf(stderr, "Timeout waiting for send completions\n");
+        // Clean up unfinished packets & release buffers
+        for (int i = batch_completed; i < submitted; ++i)
             pool.release(packets[i]);
-        }
         break;
     }
-    // Check completions...
+    // check for completions...
 }
-Resource cleanup on submit/build failure
-Example: release packet buffer on build failure
-C++
+```
+
+---
+
+## 7. Resource cleanup on submit failure
+
+Example pattern when building or submitting fails:
+```c
 if (!build_success) {
-    pool.release(packet); // release buffer
-    packets[i] = nullptr;
-    for (size_t j = 0; j < i; ++j) {
-        if (packets[j]) {
-            pool.release(packets[j]);
-            packets[j] = nullptr;
-        }
-    }
-    return -1; // fail early
+    pool.release(packet);
+    packets[i] = NULL;
+    for (size_t j = 0; j < i; ++j)
+        if (packets[j]) { pool.release(packets[j]); packets[j]=NULL; }
+    return -1;
 }
-On submit failure, release all allocated buffers for that batch
-C++
+
 if (submitted < 0) {
-    std::cerr << "io_uring_submit failed...\n";
+    fprintf(stderr, "io_uring_submit failed...\n");
     for (size_t j = start; j < end; ++j) {
-        if (packets[j]) {
-            pool.release(packets[j]); // clean all buffers
-            packets[j] = nullptr;
-        }
+        if (packets[j]) { pool.release(packets[j]); packets[j] = NULL; }
     }
     break;
 }
-Graceful termination handling
-Always check a termination flag between batches and while waiting for completions:
-C++
-for (size_t start = 0; start < num_packets; start += IO_URING_BATCH) {
-    if (terminate_flag) break;
-    // submit logic...
-}
+```
 
-while (batch_completed < submitted && !terminate_flag) {
-    if (terminate_flag) break;
-    // wait logic...
-}
-Partial submit handling
-A submit may return a count of submitted SQEs. Track submitted vs completed and process completed ones:
-C++
-int submitted = io_uring_submit(ring);
-int batch_completed = 0;
-struct io_uring_cqe *cqe;
-while (batch_completed < submitted) {
-    if (io_uring_peek_cqe(ring, &cqe) == 0) {
-        // process this completion
-        io_uring_cqe_seen(ring, cqe);
-        batch_completed++;
-    }
-}
-if (batch_completed < submitted) {
-    std::cerr << "Only processed " << batch_completed << " of " << submitted << " completions\n";
-    // Buffers already cleaned in timeout handler
-}
-Emergency cleanup
-Try to drain completions and exit queues in crash/termination paths
-C++
-void emergency_cleanup() {
-    // Clean up any pending io_uring operations
+---
+
+## 8. Emergency cleanup
+
+On termination/crash, try to clean pending operations and exit rings gracefully:
+```c
+void emergency_cleanup(std::vector<io_uring*> rings_to_exit) {
     for (io_uring* ring : rings_to_exit) {
-        if (ring) {
-            try {
-                struct io_uring_cqe *cqe;
-                while (io_uring_peek_cqe(ring, &cqe) == 0) {
-                    io_uring_cqe_seen(ring, cqe);
-                }
-                io_uring_queue_exit(ring);
-            } catch (...) {
-                // best-effort cleanup even in crash
-            }
+        if (!ring) continue;
+        struct io_uring_cqe *cqe;
+        while (io_uring_peek_cqe(ring, &cqe) == 0) {
+            io_uring_cqe_seen(ring, cqe);
         }
+        io_uring_queue_exit(ring);
     }
 }
-Scanner submit() strategy (summary)
-Prevent issues (proactive)
+```
+Wrap with try/catch or equivalent to avoid throwing further errors during cleanup.
 
-Pick safe batch sizes (e.g., 16 for TCP, 64 for ARP).
-Allocate sufficient queue depth (32–128 depending on workload).
-Always check termination flag before submitting.
-Detect issues (reactive)
+---
 
-Check io_uring_submit() return value immediately.
-Monitor timeouts (2–5 seconds examples).
-Track submitted vs completed counts.
-Recover from issues (robust)
+## 9. Graceful termination checks
 
-Release buffers on failure to avoid memory leaks.
-Clean up partial operations and incomplete buffers.
-Implement emergency cleanup on crashes.
-Attempt to continue scanning where possible.
-Report issues (informative)
+Always check `terminate_flag` in loops that:
+- Prepare and submit SQEs.
+- Wait for completions.
+That allows the scanner to stop promptly and free resources.
 
-Log clear error messages including strerror(errno).
-Log timeout warnings and partial completion counts.
-Notes / Best practices
-Batching reduces syscalls and context switches, improving throughput for high-rate scanners.
-Always handle resource lifetimes explicitly: buffers, SQEs, and CQEs.
-Choose sizes empirically for your workload and platform; prefer conservative defaults and tune later.
-Use non-blocking completion checks (peek) when you need to avoid blocking the scanner, and blocking waits when you must ensure completion before continuing.
-Code
+---
+
+## 10. Recommended scanner submit strategy (summary)
+
+1. Proactive:
+   - Use appropriate batch sizes (`TCP=16`, `ARP=64`).
+   - Allocate a queue depth that scales with load (e.g. 32–128).
+   - Check termination before submitting.
+
+2. Detect:
+   - Check `io_uring_submit()` return value.
+   - Track `submitted` vs `completed`.
+   - Use timeouts (2s for ARP, 5s for TCP as examples).
+
+3. Recover:
+   - Release buffers on failures (no leaks).
+   - Process completions to free SQ space.
+   - Clean up partial submissions and continue where possible.
+
+4. Report:
+   - Log error messages with `strerror(errno)`.
+   - Log timeout and partial-completion warnings.
+
+---
+
+## 11. Quick checklist before adding a new submit flow
+
+- [ ] Confirm batch size does not exceed SQ depth.
+- [ ] Confirm you release buffers on every error path.
+- [ ] Add timeout guard when waiting for completions.
+- [ ] Add termination checks in all loops.
+- [ ] Add clear logging for submit failures and timeouts.
+
+---
+
