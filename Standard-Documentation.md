@@ -238,6 +238,199 @@ Calculation and notes:
   - Use macro-batches to bound memory and rate; split very large scans into multiple macro-batches if needed.
 - `io_uring` is especially useful for workloads that issue many small network operations (scanners, proxies, high-performance servers) because it minimizes per-operation overhead.
 
-Included user info:
-- Prepared for/by GitHub user: hardikghimire
-- Date: 2025-12-30
+4. io_uring_prep_sendto()
+
+-> Prepares an SQE for sendto operation
+-> Simple sending operation
+-> Used in send_arp_request() for ARP packet sending
+-> sendto(socket, buffer, size, flags, destination, dest_len)
+       ↓         ↓       ↓        ↓            ↓
+    Raw     ARP    None   Broadcast  MAC
+    Socket  Packet        MAC        address
+                             (FF:FF:FF:FF:FF:FF)
+
+``` 
+            ┌─────────────────────────────────────────────────────┐
+            │ STEP 1: Setup                                       │
+            │   • Create AF_PACKET raw socket                     │
+            │   • Get source MAC/IP                               │
+            │   • Build ARP packet template                       │
+            └──────────────────────────┬──────────────────────────┘
+                                    │
+            ┌──────────────────────────▼──────────────────────────┐
+            │ STEP 2: Send ARP Requests (sendto)                  │
+            │   For each target IP (in batches of 64):            │
+            │     1. Copy template                                │
+            │     2. Set target IP in ARP header                  │
+            │     3. io_uring_prep_sendto():                      │
+            │        "Send this packet to broadcast MAC"          │
+            │     4. Submit batch                                 │
+            └──────────────────────────┬──────────────────────────┘
+                                    │
+            ┌──────────────────────────▼──────────────────────────┐
+            │ NETWORK: ARP Request Flows                          │
+            │   Ethernet: FF:FF:FF:FF:FF:FF → Your MAC            │
+            │   Payload: "Who has 192.168.1.1?"                   │
+            └──────────────────────────┬──────────────────────────┘
+                                    │
+            ┌──────────────────────────▼──────────────────────────┐
+            │ STEP 3: Receive ARP Replies (recvmsg)               │
+            │   • Setup receive on same socket                    │
+            │   • Wait for replies (timeout: 1500ms)              │
+            │   • Parse ARP reply: "192.168.1.1 is at MAC:XX:XX"  │
+            └─────────────────────────────────────────────────────┘
+```
+
+`constexpr size_t BATCH_SIZE = 64;` -> ARP batch size
+
+64 ARP requests:
+    64 × io_uring_prep_sendto() (memory writes, ~10 cycles each)
+    + 1 × io_uring_submit() syscall (~1000 cycles)
+    Total: ~640 + 1000 = 1,640 cycles (39x faster!)
+
+Why ARP uses prep_sendto():
+
+-> ARP packets are simple.
+-> Always sent to broadcast mac.
+-> Fixed structure (Ethernet+ARP headers).
+-> sendto() API matches ARP requirements perfectly.
+-> Combined with io_uring batching.
+
+5. io_uring_prep_recvmsg()
+
+-> Prepares an SQE for recvmsg operation
+-> Used in receive_arp_reply() and receive_response() for receiving packets
+
+SQE example:
+```
+sqe = {
+    opcode: IORING_OP_RECVMSG,  // Operation: RECEIVE!
+    fd: recv_sock,              // Socket to listen on
+    addr: buffer_addr,          // Where to put received data
+    len: buffer_size,           // Max bytes to receive
+    msg_flags: 0,               // Receive flags
+    // Tells kernel: "Listen on this socket, store data here"
+};
+```
+
+For TCP response:
+```
+sqe = io_uring_get_sqe(&ring);
+io_uring_prep_recvmsg(sqe, recv_sock, &msg, 0);
+```
+
+For ARP response:
+```
+sqe = io_uring_get_sqe(ring);
+io_uring_prep_recvmsg(sqe, sock, &msg, 0);
+```
+
+``` 
+            ┌─────────────────────────────────────────────────┐
+            │            SEND THREADS (Multiple)              │
+            │  Thread 1: Send to ports 1-100                  │
+            │  Thread 2: Send to ports 101-200                │
+            │  Thread 3: Send to ports 201-300                │
+            │  ALL sending SYN packets...                     │
+            └──────────────────────┬──────────────────────────┘
+                                   │
+            ┌──────────────────────▼──────────────────────────┐
+            │          SINGLE RECEIVE THREAD                  │
+            │  One io_uring_prep_recvmsg() listening          │
+            │  Catches ALL replies from ALL ports             │
+            │  Processes and routes to correct result         │
+            └─────────────────────────────────────────────────┘
+```
+
+Without io_uring_submit():
+    200 packets × [select() + recv()] = 200 × 2 syscalls = 400 syscalls! 💥
+
+With io_uring_submit():
+    200 packets × io_uring_submit() = 200 syscalls (receiving) + 0 checking syscalls (peek_cqe) ✅
+    Total: 200 syscalls total
+
+6. io_uring_sqe_set_data()
+
+-> Attaches a return address to know which request belongs to which buffer.
+-> Sets user data pointer in SQE.
+-> Used to associate buffers with completion events.
+
+Problem without user data:
+```
+sqe = { opcode: SENDMSG, fd: sock, addr: buffer, ... }
+    -> Impossible to recognize which request used which buffer.
+```
+
+With user data:
+```
+sqe = { opcode: SENDMSG, fd: sock, addr: buffer, ... }
+sqe.user_data = (uint64_t)buffer;
+    -> Now we can recognize which buffer was used for this request.
+```
+
+Usage examples:
+
+For sending packet:
+```
+io_uring_prep_sendmsg(sqe, sock, &msgs[i], 0); // send packet
+io_uring_sqe_set_data(sqe, packets[i]);       // packet buffer
+// When send completes, you will get packets[i] back
+```
+
+For receiving packet:
+```
+io_uring_prep_recvmsg(sqe, recv_sock, &msg, 0); // "Listen"
+io_uring_sqe_set_data(sqe, buffer);             // "Put data HERE"
+// When packet arrives, you will know WHICH buffer has the data!
+```
+
+Why we need sqe_set_data() ?
+-> Buffer management: know which buffer to free/use.
+-> Result correlation: match replies to sent requests.
+-> Memory safety: prevent leaks, enable cleanup.
+-> Performance: enable zero-copy buffer recycling.
+
+What user_data can be ?
+-> `io_uring_sqe_set_data(sqe, (void*)buffer_ptr);`    -> Pointer
+-> `io_uring_sqe_set_data(sqe, (void*)port_number);`   -> Integer
+-> `io_uring_sqe_set_data(sqe, (void*)0xDEADBEEF);`    -> Magic number
+-> `io_uring_sqe_set_data(sqe, (void*)&some_struct);`  -> Struct pointer
+
+How kernel handles it?
+-> Kernel just COPIES the 64-bit value but does not interpret it, instead passes it back unchanged in completion — a private "cookie" for tracking.
+
+Why zero-copy buffer management ?
+
+When packet sent from buffer:
+```
+io_uring_sqe_set_data(sqe, buffer);
+```
+
+When packet send completes:
+```
+buffer = io_uring_cqe_get_data(cqe);  // Get buffer back
+reuse_buffer(buffer);                 // Reuse for next packet!
+```
+No allocation/deallocation per packet!
+
+Resource cleanup in emergency:
+```
+char* pending_buffer = io_uring_cqe_get_data(cqe);
+delete[] pending_buffer;  // Clean up even on crash!
+```
+
+Memory leak example:
+
+Send 1000 packets
+```
+for (int i = 0; i < 1000; i++) {
+    buffer = allocate_packet();
+    io_uring_prep_sendmsg(sqe, sock, ...);
+    // NO set_data! 
+    io_uring_submit(ring);
+}
+```
+-> Completions arrive...
+-> Which buffer to free? NO IDEA!
+-> 1000 buffers LEAKED!
+```
