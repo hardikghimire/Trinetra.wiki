@@ -180,6 +180,7 @@ Final notes
     └─────────────────────────────────┴─────────────────────────────────┘
             ↑                                    ↑
             scanner filled this!                  scanner filled this!
+
 ```
 
     What does io_uring_get_sqe mean?
