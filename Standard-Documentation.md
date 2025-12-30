@@ -901,6 +901,208 @@ Benefits:
 
 ---
 
-If you want, I can:
-- Append this as a new section to the earlier `io_uring_submit()` document, or
-- Produce a single README combining both `submit()` and `peek_cqe()` with cross-references and example code that compiles.
+# io_uring_wait_cqe_timeout() — System-level reference
+
+A focused, GitHub-friendly reference for `io_uring_wait_cqe_timeout()` as used in high-performance scanners (ARP/TCP). Covers blocking-with-timeout behavior, return codes, example usage patterns, interaction with per-port timeouts (tick model), and benefits.
+
+---
+
+## 1. What `io_uring_wait_cqe_timeout()` does
+
+- Waits for a completion queue entry (CQE) with a user-specified timeout.
+- Blocks the caller until:
+  - A completion arrives (returns 0), or
+  - The timeout expires (returns -ETIME), or
+  - A different error occurs (returns another negative errno).
+- Useful when you want to wait for work but still bound latency with a maximum wait time.
+
+Prototype (conceptual):
+```c
+int io_uring_wait_cqe_timeout(struct io_uring *ring,
+                              struct io_uring_cqe **cqe_ptr,
+                              const struct __kernel_timespec *timeout);
+```
+
+Return semantics:
+- 0: CQE available (success) — process `*cqe_ptr`.
+- -ETIME: timeout expired — no CQE within the given interval.
+- other negative: real error — inspect and handle.
+
+---
+
+## 2. Common uses in a scanner
+
+- ARP reply reception — wait briefly for ARP replies after sending requests.
+- TCP response reception — wait for SYN-ACK / RST / other flags after sending SYNs.
+- Hybrid loops where you want to wait for an event but still periodically perform housekeeping (timeouts, resubmits).
+
+---
+
+## 3. ARP response example
+
+Wait for ARP reply with a timeout (pseudo-C):
+```c
+struct io_uring_cqe *cqe;
+struct __kernel_timespec timeout_ts = {
+    .tv_sec = 0,
+    .tv_nsec = 200 * 1000 * 1000  // 200 ms
+};
+
+int ret = io_uring_wait_cqe_timeout(ring, &cqe, &timeout_ts);
+if (ret == 0) {
+    // Got an ARP reply — process
+    int bytes = cqe->res;
+    if (bytes > 0) {
+        // Extract MAC address from ARP payload
+    }
+    io_uring_cqe_seen(ring, cqe);
+} else if (ret == -ETIME) {
+    // No ARP reply within timeout — host likely down / no reply
+    mark_no_response(host);
+} else {
+    // Unexpected error
+    fprintf(stderr, "wait_cqe_timeout error: %s\n", strerror(-ret));
+}
+```
+
+---
+
+## 4. TCP response example (tick-based loop)
+
+Scanner pattern: send packets, then wait for replies with short ticks (e.g., 10 ms).
+```c
+while (!port_states.empty() && !terminate_flag) {
+    struct __kernel_timespec timeout_ts = {
+        .tv_sec  = 0,
+        .tv_nsec = 10 * 1000 * 1000  // 10 ms tick
+    };
+
+    struct io_uring_cqe *cqe;
+    int ret = io_uring_wait_cqe_timeout(&ring, &cqe, &timeout_ts);
+
+    if (ret == 0) {
+        // TCP packet received — process and acknowledge
+        process_response(..., cqe);
+        io_uring_cqe_seen(ring, cqe);
+    } else if (ret == -ETIME) {
+        // Tick expired — use this opportunity to check per-port timeouts
+        check_port_timeouts();
+    } else {
+        // Real error
+        fprintf(stderr, "wait_cqe_timeout error: %s\n", strerror(-ret));
+    }
+}
+```
+
+---
+
+## 5. Tick model: short waits vs per-port timeouts
+
+- The `timeout` passed to `io_uring_wait_cqe_timeout()` is a loop tick — not the per-port RTT timeout.
+- Typical approach:
+  - Use a short tick (10 ms in examples) to periodically wake and perform bookkeeping.
+  - Track a per-port deadline (e.g., port-specific timeout like 50 ms or 200 ms).
+  - On each tick, check whether any port's deadline has been exceeded and mark it timed out if so.
+
+Illustrative timeline:
+- Time 0: send SYN to port 80, per-port timeout = 50 ms, start 10 ms tick
+- Time 10 ms: tick — 10 < 50 → continue waiting
+- Time 15 ms: packet arrives — kernel wakes program immediately, process response, mark open
+- Time 0..200 ms: for slow ports, multiple ticks occur until packet arrives or per-port deadline passes
+
+This model gives:
+- Prompt processing when kernel delivers a packet (no need to wait to next tick).
+- Fine-grained per-port timeouts while keeping loop wakeups cheap and bounded.
+
+---
+
+## 6. Differences: peek_cqe() vs wait_cqe_timeout()
+
+- peek_cqe():
+  - Non-blocking memory-only check; returns immediately (0 or -EAGAIN).
+  - Good for ultra-low latency polling loops and when you have other work to do.
+  - Can lead to busy loops unless you add sleeps/backoff.
+
+- wait_cqe_timeout():
+  - Blocks (up to the timeout) waiting for an event — reduces spin/wake overhead.
+  - Good when you can tolerate short, bounded blocking and want predictable wake intervals.
+  - Combines the responsiveness of immediate wake on arrival with a bounded maximum sleep.
+
+Choose:
+- peek when you want to actively poll with custom backoff.
+- wait_cqe_timeout when you prefer a simpler loop that sleeps until work or until the tick expires.
+
+---
+
+## 7. Handling return codes & errors
+
+- 0: success
+  - Process `cqe->res` and any user data.
+  - Call `io_uring_cqe_seen(ring, cqe)` after processing.
+
+- -ETIME: timeout
+  - Normal condition — use to drive per-port timeout checks and housekeeping.
+
+- other negative:
+  - Unexpected errors. Log and take remedial action (ring reset, emergency cleanup).
+
+Example:
+```c
+int ret = io_uring_wait_cqe_timeout(ring, &cqe, &timeout_ts);
+if (ret == 0) {
+    // handle completion
+} else if (ret == -ETIME) {
+    // handle tick
+} else {
+    fprintf(stderr, "wait_cqe_timeout failed: %s\n", strerror(-ret));
+    // consider emergency cleanup
+}
+```
+
+---
+
+## 8. Pipeline and how it fits into scanning
+
+Typical pipeline:
+- Send packets → Wait for replies (wait_cqe_timeout) → Process results → Repeat
+
+Characteristics:
+- Immediate processing when kernel delivers a CQE.
+- Bounded sleeps allow periodic maintenance (timeouts, resubmits, logging).
+- Flexible per-port deadlines let you adapt to RTT and network conditions.
+
+---
+
+## 9. Practical tips & pitfalls
+
+- Use short ticks (5–20 ms) for interactive scanning; tune based on target network RTT and CPU constraints.
+- Use per-port deadlines (based on RTT estimates / configured timeouts) rather than relying on the tick alone.
+- Always call `io_uring_cqe_seen()` after processing a CQE to free completion slots.
+- Distinguish between tick timeouts (-ETIME) and per-port timeouts — tick just triggers a bookkeeping pass.
+- Handle network errors reported in `cqe->res` (negative values) and free buffers promptly.
+- On severe or repeated errors, consider draining/downscaling or performing emergency cleanup on the ring.
+
+---
+
+## 10. Benefits of wait-with-timeout in scanners
+
+- Prompt processing when responses arrive (kernel wakes immediately).
+- Controlled CPU usage (blocks while idle, unlike busy spin).
+- Predictable ticks for timeout handling and bookkeeping.
+- Works well with dynamic RTT-based timeouts and mixed network conditions.
+- Improves user experience by showing results as soon as they arrive.
+
+---
+
+## 11. Quick checklist before using wait_cqe_timeout()
+
+- [ ] Choose a sensible loop tick (e.g., 5–20 ms) suited to your latency and CPU budget.
+- [ ] Track per-port deadlines independent of the tick.
+- [ ] Distinguish -ETIME (tick expiry) vs real errors (other negatives).
+- [ ] Call `io_uring_cqe_seen()` after processing each CQE.
+- [ ] Handle `cqe->res` error codes and release resources promptly.
+- [ ] Add `terminate_flag` checks to allow graceful shutdown.
+
+---
+
+
