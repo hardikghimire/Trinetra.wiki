@@ -178,10 +178,9 @@ SQ Ring Buffer (After filling):
 │ Packet: TCP SYN                 │ Packet: TCP SYN                 │
 │ Buffer: 0x7f8a1b2c3d            │ Buffer: 0x7f8a1b2c4e            │
 └─────────────────────────────────┴─────────────────────────────────┘
+```
         ↑                                ↑
         scanner filled this!             scanner filled this!
-
-```
 
     What does io_uring_get_sqe mean?
         -> It is an empty "form rack" containing slots to fill operations.
