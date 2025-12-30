@@ -1,6 +1,7 @@
 ## io_uring Functions Used
+---
 
-High-level overview of the setup and flows:
+## High-level overview of the setup and flows:
 
 ```
 ┌─────────────────────────────────────────────────────────┐
@@ -35,7 +36,7 @@ High-level overview of the setup and flows:
   └─────────────────────────────────────────────────────┘
 ```
 
-1. io_uring_queue_init()
+## 1. io_uring_queue_init()
 
 A concise guide to what io_uring queue initialization does and how it looks in memory.
 
@@ -154,10 +155,7 @@ Final notes
 - io_uring moves many operations from syscall-heavy paths into shared-memory coordination, making high-throughput I/O (or packet submission) much faster.
 - Choose queue_depth according to workload: larger for higher concurrency, but bounded to reasonable defaults (here: min 32, max 128).
 
-2. io_uring_get_sqe()
-
-Author: hardikghimire
-Date: 2025-12-30
+## 2. io_uring_get_sqe()
 
 Summary:
 - `io_uring_get_sqe()` returns a pointer to an empty submission queue entry (SQE) in the submission ring. Treat each SQE like a blank form you fill to describe a kernel I/O operation (e.g., send a packet).
@@ -198,7 +196,9 @@ Why it matters (contrast with traditional I/O):
   2. Submit the whole batch once — kernel processes multiple operations with fewer syscalls/context switches
 - Result: much higher throughput and lower syscall overhead for many small operations (e.g., network scanners).
 
-3. io_uring_prep_sendmsg()
+---
+
+## 3. io_uring_prep_sendmsg()
 
 What it does:
 - `io_uring_prep_sendmsg()` populates an SQE with sendmsg-like parameters. When called repeatedly it enables micro-batching: prepare multiple sends, then submit them together.
@@ -444,5 +444,3 @@ Notes / best practices
 - Use a single receive SQE (or a small set of receive SQEs) to collect replies from many send threads; route/dispatch completions in user-space.
 - Keep timeouts and receive-window sizes tuned (example ARP receive timeout: 1500 ms).
 
-If you want, I can convert this into a dedicated README.md with links to the code locations that call each helper, or add small C snippets showing exact `io_uring` API usage patterns.
-```
