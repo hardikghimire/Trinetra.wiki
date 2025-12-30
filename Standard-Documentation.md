@@ -238,8 +238,6 @@ Calculation and notes:
   - Use macro-batches to bound memory and rate; split very large scans into multiple macro-batches if needed.
 - `io_uring` is especially useful for workloads that issue many small network operations (scanners, proxies, high-performance servers) because it minimizes per-operation overhead.
 
-# system-level-info
-
 This document explains key io_uring helpers used for high-performance packet I/O in the project. It covers:
 - `io_uring_prep_sendto()` for sending ARP packets
 - `io_uring_prep_recvmsg()` for receiving packets (ARP/TCP)
