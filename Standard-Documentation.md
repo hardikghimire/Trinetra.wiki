@@ -1468,32 +1468,32 @@ Without `cqe_seen()` the head never advances and you will repeatedly see CQE1.
 ## [NOTE]
 - scanner use pooling
                         
-- step 1 (clean up process)
-- kernel marks ring as closed.
-- no new operations accepted.
-- completes pending operations.
+## step 1 (clean up process)
+    - kernel marks ring as closed.
+    - no new operations accepted.
+    - completes pending operations.
     
-- step 2 (free shared memory)
-- unmaps the SQ/CQ ring buffers.
-- return memory to system.
+## step 2 (free shared memory)
+    - unmaps the SQ/CQ ring buffers.
+    - return memory to system.
 
-- step 3 (close special file)
-- closes the ring_fd file descriptor.
+## step 3 (close special file)
+    - closes the ring_fd file descriptor.
 
 ## Without cleanup (memory leak)
-- Thread 1: Creates ring (10MB) → Exits (10MB leaked!)
-- Thread 2: Creates ring (10MB) → Exits (10MB leaked!)
-- Thread 3: Creates ring (10MB) → Exits (10MB leaked!)
-- Scan 100 times → 1000MB LEAKED! 💥
+    - Thread 1: Creates ring (10MB) → Exits (10MB leaked!)
+    - Thread 2: Creates ring (10MB) → Exits (10MB leaked!)
+    - Thread 3: Creates ring (10MB) → Exits (10MB leaked!)
+    - Scan 100 times → 1000MB LEAKED! 💥
 
 ## With cleanup (no memory leak)
-- Thread 1: Creates ring (10MB) → Exits → Frees (0MB)
-- Thread 2: Creates ring (10MB) → Exits → Frees (0MB)
-- Thread 3: Creates ring (10MB) → Exits → Frees (0MB)
-- Scan 100 times → Clean every time! ✅
+    - Thread 1: Creates ring (10MB) → Exits → Frees (0MB)
+    - Thread 2: Creates ring (10MB) → Exits → Frees (0MB)
+    - Thread 3: Creates ring (10MB) → Exits → Frees (0MB)
+    - Scan 100 times → Clean every time! ✅
 
-Memory areas freed
-
+## Memory areas freed
+```
 ┌─────────────────────────────────────┐
 │ Before io_uring_queue_exit():       │
 │                                     │
@@ -1519,5 +1519,5 @@ Memory areas freed
 │ │ (SQ/CQ GONE!)                   │ │
 │ └─────────────────────────────────┘ │
 └─────────────────────────────────────┘
-
+```
 
