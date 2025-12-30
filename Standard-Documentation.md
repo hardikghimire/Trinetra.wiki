@@ -161,6 +161,7 @@ Final notes
     -> Used extensively in packet sending and receiving functions.
 
     SQ Ring Buffer (Empty Forms Rack):
+```
     ┌────────────┬────────────┬────────────┬────────────┐
     │ Form Slot 0│ Form Slot 1│ Form Slot 2│ Form Slot 3│
     │ [  EMPTY  ]│ [  EMPTY  ]│ [  EMPTY  ]│ [  EMPTY  ]│
@@ -179,6 +180,7 @@ Final notes
     └─────────────────────────────────┴─────────────────────────────────┘
             ↑                                    ↑
             scanner filled this!                  scanner filled this!
+```
 
     What does io_uring_get_sqe mean?
         -> It is an empty "form rack" containing slots to fill operations.
@@ -205,6 +207,7 @@ Final notes
 
     Example: PORT SCAN BATCH (MACRO) = 70 ports
 
+```
     ┌────────────────────────────────────────────────────┐
     │           PORT SCAN BATCH (MACRO) = 70 ports       │
     ├────────────────────────────────────────────────────┤
@@ -240,7 +243,7 @@ Final notes
     │    │ Send ports: 65-70 (last 6)                  │ │
     │    └─────────────────────────────────────────────┘ │
     └────────────────────────────────────────────────────┘
-
+```
     Calculation:
         - 70 ports ÷ 16 per io_uring batch = 4.375 batches → round up = 5 io_uring_submit() calls
         - So: scanning 70 ports requires 5 io_uring submit operations
