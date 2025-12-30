@@ -106,21 +106,32 @@ Memory layout after init
 ------------------------
 Your program's virtual memory (user-space):
 ┌─────────────────────────────────────────┐
+
 │ Your Code & Data                        │
+
 ├─────────────────────────────────────────┤
-│ SQ Ring Buffer (N entries)              │ ← you write SQ entries here
+
+│ SQ Ring Buffer (N entries)              │ 
+← you write SQ entries here
 │ Each entry: "Send packet to port X"     │
+
 ├─────────────────────────────────────────┤
-│ CQ Ring Buffer (N entries)              │ ← kernel writes completions here
+
+│ CQ Ring Buffer (N entries)              │
+ ← kernel writes completions here
 │ Each entry: "Port X: Got RST response"  │
+
 └─────────────────────────────────────────┘
     ↑
     │ Mapped to same physical memory
     ↓
 Kernel view (kernel virtual addresses):
 ┌─────────────────────────────────────────┐
+
 │ Kernel sees the SAME SQ/CQ buffers      │
+
 │ (accessed using kernel virtual addresses)│
+
 └─────────────────────────────────────────┘
 
 Important indices
