@@ -183,37 +183,25 @@ SQ Ring Buffer (After filling):
 ```
 
 What does io_uring_get_sqe mean?
-
     -> It is an empty "form rack" containing slots to fill operations.
-
     -> The scanner can add many slots (e.g., 64) containing operations at once.
 
 Without io_uring (traditional / old way):
-
      1. "Kernel, send to port 80" → Wait → Done
-
      2. "Kernel, send to port 443" → Wait → Done
-
      3. "Kernel, send to port 22" → Wait → Done
-
      ... repeat for each packet ...
 
 With io_uring (batching / scanner way):
-
      1. Fill slots 0-63 with 64 packets (via repeated io_uring_get_sqe + prep)
-
      2. "Kernel, send ALL these 64 packets!" → ONE wait → ALL done!
 
 3. io_uring_prep_sendmsg()
-
     -> Prepares an SQE for a sendmsg operation.
-
     -> It is micro-batching: how many packets to prepare and send per io_uring submit.
 
     Terminology
-
     - Macro-batch: the overall scan batch (example: scan 70/100 ports).
-
     - Micro-batch: number of packets prepared per io_uring submit (example: prep_sendmsg = 16).
 
     Example: PORT SCAN BATCH (MACRO) = 70 ports
