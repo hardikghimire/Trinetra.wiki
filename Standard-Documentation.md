@@ -447,14 +447,17 @@ Notes / best practices
 # 7. io_uring_submit()
 
 -> Submits SQEs to the kernel for processing
+
 -> Called after preparing one or more SQEs
 
 Before submit:
     -> SQ Ring: [Form1][Form2][Form3]...[Form16]  (Just in memory)
+
     -> Kernel does not know about them!
 
 After submit:
     -> SQ Ring: [ ][ ][ ][ ]...[ ]  (Emptied!)
+
     -> Kernel now processes ALL 16 requests!
 
 For TCP scanning:
