@@ -117,7 +117,7 @@ Your program's virtual memory (user-space):
 └─────────────────────────────────────────┘
     ↑
     │ Mapped to same physical memory
-     ↓
+    ↓
 Kernel view (kernel virtual addresses):
 ┌─────────────────────────────────────────┐
 │ Kernel sees the SAME SQ/CQ buffers      │
