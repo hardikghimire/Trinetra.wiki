@@ -1,7 +1,7 @@
 ## io_uring Functions Used
 ---
 
-## High-level overview of the setup and flows:
+## overview of the setup and flows:
 
 ```
 ┌─────────────────────────────────────────────────────────┐
@@ -36,7 +36,7 @@
   └─────────────────────────────────────────────────────┘
 ```
 
-## 1. io_uring_queue_init()
+# io_uring_queue_init()
 
 A concise guide to what io_uring queue initialization does and how it looks in memory.
 
@@ -198,7 +198,7 @@ Why it matters (contrast with traditional I/O):
 
 ---
 
-## 3. io_uring_prep_sendmsg()
+# io_uring_prep_sendmsg()
 
 What it does:
 - `io_uring_prep_sendmsg()` populates an SQE with sendmsg-like parameters. When called repeatedly it enables micro-batching: prepare multiple sends, then submit them together.
@@ -247,7 +247,7 @@ This document explains key io_uring helpers used for high-performance packet I/O
 
 ---
 
-## 4. io_uring_prep_sendto()
+# io_uring_prep_sendto()
 
 Purpose
 - Prepare an SQE for a `sendto` operation.
@@ -310,7 +310,7 @@ Why ARP uses `prep_sendto()`:
 
 ---
 
-## 5. io_uring_prep_recvmsg()
+# io_uring_prep_recvmsg()
 
 Purpose
 - Prepare an SQE for a `recvmsg` operation to receive data into a buffer.
@@ -365,7 +365,7 @@ Syscall comparison
 
 ---
 
-## 6. io_uring_sqe_set_data()
+# io_uring_sqe_set_data()
 
 Purpose
 - Attach a 64-bit user-data value to an SQE so that when the completion event (CQE) arrives, the caller can identify which request the CQE corresponds to.
@@ -435,7 +435,7 @@ for (int i = 0; i < 1000; i++) {
 // When completions arrive, there's no reliable way to know which buffer belongs to which CQE.
 // Result: 1000 buffers may be leaked.
 ```
-## 7. io_uring submit()
+# io_uring submit()
 
 What `io_uring_submit()` does
 
@@ -903,10 +903,6 @@ Benefits:
 
 # io_uring_wait_cqe_timeout() — System-level reference
 
-A focused, GitHub-friendly reference for `io_uring_wait_cqe_timeout()` as used in high-performance scanners (ARP/TCP). Covers blocking-with-timeout behavior, return codes, example usage patterns, interaction with per-port timeouts (tick model), and benefits.
-
----
-
 ## 1. What `io_uring_wait_cqe_timeout()` does
 
 - Waits for a completion queue entry (CQE) with a user-specified timeout.
@@ -1106,10 +1102,6 @@ Characteristics:
 ---
 
 # io_uring_cqe_get_data() — System-level reference
-
-A concise, GitHub-friendly reference for `io_uring_cqe_get_data()` and how it is used in a high-performance scanner to associate and reclaim buffers for send/receive operations.
-
----
 
 ## 1. What `io_uring_cqe_get_data()` does
 
