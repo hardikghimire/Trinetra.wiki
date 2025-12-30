@@ -1473,7 +1473,7 @@ With cqe_seen():
             // Next loop: Gets NEXT completion!
         }
 
-Visual Representation:
+## Visual Representation:
 
 BEFORE PROCESSING:
 ```
