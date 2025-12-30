@@ -1,13 +1,13 @@
 [Diagram Analogy of Scanner]
 
 
-                    ┌─────────────────────────────────────────────────────────┐
-                    │                    SETUP PHASE                          │
-                    │  io_uring_queue_init()  ← Create RINGS                  │
-                    │  1. SEND Ring: For OUTGOING packets                     │
-                    │  2. RECEIVE Ring: For INCOMING packets                  │
-                    │  (Both rings work in PARALLEL)                          │
-                    └─────────────────┬───────────────────────────────────────┘
+                        ┌──────────────────────────────────────────────────────┐
+                        │                    SETUP PHASE                       │
+                        │  io_uring_queue_init()  ← Create RINGS               │
+                        │  1. SEND Ring: For OUTGOING packets                  │
+                        │  2. RECEIVE Ring: For INCOMING packets               │
+                        │  (Both rings work in PARALLEL)                       │
+                        └─────────────────┬────────────────────────────────────┘
                                       │
                         ╔══════════════════════════════════════════════════════╗
                         ║  TWO PARALLEL FLOWS (Both Active Simultaneously)     ║
