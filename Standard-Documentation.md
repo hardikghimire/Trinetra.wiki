@@ -178,23 +178,23 @@ SQ Ring Buffer (After filling):
 │ Packet: TCP SYN                 │ Packet: TCP SYN                 │
 │ Buffer: 0x7f8a1b2c3d            │ Buffer: 0x7f8a1b2c4e            │
 └─────────────────────────────────┴─────────────────────────────────┘
-```
         ↑                                ↑
         scanner filled this!             scanner filled this!
+```
 
-    What does io_uring_get_sqe mean?
-        -> It is an empty "form rack" containing slots to fill operations.
-        -> The scanner can add many slots (e.g., 64) containing operations at once.
+What does io_uring_get_sqe mean?
+    -> It is an empty "form rack" containing slots to fill operations.
+    -> The scanner can add many slots (e.g., 64) containing operations at once.
 
-    Without io_uring (traditional / old way):
-        1. "Kernel, send to port 80" → Wait → Done
-        2. "Kernel, send to port 443" → Wait → Done
-        3. "Kernel, send to port 22" → Wait → Done
-        ... repeat for each packet ...
+Without io_uring (traditional / old way):
+     1. "Kernel, send to port 80" → Wait → Done
+     2. "Kernel, send to port 443" → Wait → Done
+     3. "Kernel, send to port 22" → Wait → Done
+     ... repeat for each packet ...
 
-    With io_uring (batching / scanner way):
-        1. Fill slots 0-63 with 64 packets (via repeated io_uring_get_sqe + prep)
-        2. "Kernel, send ALL these 64 packets!" → ONE wait → ALL done!
+With io_uring (batching / scanner way):
+     1. Fill slots 0-63 with 64 packets (via repeated io_uring_get_sqe + prep)
+     2. "Kernel, send ALL these 64 packets!" → ONE wait → ALL done!
 
 3. io_uring_prep_sendmsg()
 
