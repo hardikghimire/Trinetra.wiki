@@ -1456,37 +1456,38 @@ Without `cqe_seen()` the head never advances and you will repeatedly see CQE1.
 ## what  is pooling ?
  - it is task frequent checker used by user program side.
 
- - YOU: "Hey Kernel, do these 100 packets" → Submit to SQ
- - YOU: [Check CQ] "Done? No..." 
- - YOU: [Check CQ in 1ms] "Done? No..."
- - YOU: [Check CQ in 1ms] "Done? YES!"
- - YOU: Process results
- - YOU never sleep! YOU constantly check!
- - due to checking frequently it is faster than (ring_fd) but waste cpu.
+  ## Analogy:
+   - YOU: "Hey Kernel, do these 100 packets" → Submit to SQ
+   - YOU: [Check CQ] "Done? No..." 
+   - YOU: [Check CQ in 1ms] "Done? No..."
+   - YOU: [Check CQ in 1ms] "Done? YES!"
+   - YOU: Process results
+   - YOU never sleep! YOU constantly check!
+   - due to checking frequently it is faster than (ring_fd) but waste cpu.
 
                             
-## [NOTE]
+## [NOTE]:
   - scanner use pooling
                         
-## step 1 (clean up process)
+## step 1 (clean up process):
   - kernel marks ring as closed.
   - no new operations accepted.
   - completes pending operations.
     
-## step 2 (free shared memory)
+## step 2 (free shared memory):
   - unmaps the SQ/CQ ring buffers.
   - return memory to system.
 
-## step 3 (close special file)
+## step 3 (close special file):
   - closes the ring_fd file descriptor.
 
-## Without cleanup (memory leak)
+## Without cleanup (memory leak):
   - Thread 1: Creates ring (10MB) → Exits (10MB leaked!)
   - Thread 2: Creates ring (10MB) → Exits (10MB leaked!)
   - Thread 3: Creates ring (10MB) → Exits (10MB leaked!)
   - Scan 100 times → 1000MB LEAKED! 💥
 
-## With cleanup (no memory leak)
+## With cleanup (no memory leak):
   - Thread 1: Creates ring (10MB) → Exits → Frees (0MB)
   - Thread 2: Creates ring (10MB) → Exits → Frees (0MB)
   - Thread 3: Creates ring (10MB) → Exits → Frees (0MB)
