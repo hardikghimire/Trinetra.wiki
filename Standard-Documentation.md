@@ -1444,7 +1444,7 @@ Without `cqe_seen()` the head never advances and you will repeatedly see CQE1.
 ```
 
 ## what is ring_fd (ring File Discriptor) ?
- - it is an notificaion path between user program and kernel
+It is an notificaion path between user program and kernel
 
       ## Analogy:
           Scanner: "Hey Kernel, do these 100 packets" → Submit to SQ
@@ -1455,7 +1455,7 @@ Without `cqe_seen()` the head never advances and you will repeatedly see CQE1.
 
                             
 ## what  is pooling ?
- - it is task frequent checker used by user program side.
+It is task frequent checker used by user program side.
 
       ## Analogy:
           Scanner: "Hey Kernel, do these 100 packets" → Submit to SQ
