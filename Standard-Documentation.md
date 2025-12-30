@@ -435,13 +435,10 @@ for (int i = 0; i < 1000; i++) {
 // When completions arrive, there's no reliable way to know which buffer belongs to which CQE.
 // Result: 1000 buffers may be leaked.
 ```
-# io_uring submit() — System-level reference
-
-A concise, GitHub-friendly reference for how `io_uring_submit()` is used in a high-performance scanner (TCP / ARP), covering the submit lifecycle, batching strategy, error handling, timeouts, and cleanup.
+## 7. io_uring submit()
 
 ---
-
-## 1. What `io_uring_submit()` does
+# What `io_uring_submit()` does
 
 - Submits one or more prepared SQEs (submission queue entries) to the kernel for processing.
 - Typically called after preparing several SQEs in userspace so the kernel can process them in a batch.
@@ -455,7 +452,7 @@ High-level flow:
 
 ---
 
-## 2. Batching examples (scanner use-cases)
+# Batching examples (scanner use-cases)
 
 TCP scanning (example: batch of 16):
 ```c
@@ -498,7 +495,7 @@ Performance comparison:
 
 ---
 
-## 3. Before / After submit (visual)
+# Before / After submit (visual)
 
 Before `submit()` (userspace only):
 ```
@@ -517,7 +514,7 @@ Pattern: Fill → Submit → Fill → Submit → Check completions...
 
 ---
 
-## 4. Error handling & robustness
+# Error handling & robustness
 
 Always check the return value of `io_uring_submit()` immediately.
 
@@ -558,7 +555,7 @@ Key handling strategies:
 
 ---
 
-## 5. Handling "SQ full" and partial submits
+# Handling "SQ full" and partial submits
 
 If the SQ becomes full, you must process completions to free space before submitting more.
 
@@ -586,7 +583,7 @@ If only a subset of `submitted` completes within a timeout, handle the partial r
 
 ---
 
-## 6. Timeout handling
+# Timeout handling
 
 ARP timeout example (2s):
 ```c
@@ -626,7 +623,7 @@ while (batch_completed < submitted && !terminate_flag) {
 
 ---
 
-## 7. Resource cleanup on submit failure
+# Resource cleanup on submit failure
 
 Example pattern when building or submitting fails:
 ```c
@@ -649,7 +646,7 @@ if (submitted < 0) {
 
 ---
 
-## 8. Emergency cleanup
+# Emergency cleanup
 
 On termination/crash, try to clean pending operations and exit rings gracefully:
 ```c
@@ -668,7 +665,7 @@ Wrap with try/catch or equivalent to avoid throwing further errors during cleanu
 
 ---
 
-## 9. Graceful termination checks
+# Graceful termination checks
 
 Always check `terminate_flag` in loops that:
 - Prepare and submit SQEs.
@@ -677,7 +674,7 @@ That allows the scanner to stop promptly and free resources.
 
 ---
 
-## 10. Recommended scanner submit strategy (summary)
+# Recommended scanner submit strategy (summary)
 
 1. Proactive:
    - Use appropriate batch sizes (`TCP=16`, `ARP=64`).
@@ -700,7 +697,7 @@ That allows the scanner to stop promptly and free resources.
 
 ---
 
-## 11. Quick checklist before adding a new submit flow
+# Quick checklist before adding a new submit flow
 
 - [ ] Confirm batch size does not exceed SQ depth.
 - [ ] Confirm you release buffers on every error path.
