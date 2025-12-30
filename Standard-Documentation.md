@@ -1496,7 +1496,8 @@ Visual Representation:
 
 ---
 
-12. io_uring_queue_exit()
+
+## 12. io_uring_queue_exit()
 
 - Used to clean up and exit io_uring rings
 - Called in multiple locations for cleanup
