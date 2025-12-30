@@ -1427,7 +1427,7 @@ Without `cqe_seen()` the head never advances and you will repeatedly see CQE1.
 
     - Used to clean up and exit io_uring rings
     - Called in multiple locations for cleanup
-   
+                 ```
                     Before exit:                  After exit:
                     ┌─────────────────┐            ┌─────────────────┐
                     │  Your Program   │            │  Your Program   │
@@ -1440,9 +1440,9 @@ Without `cqe_seen()` the head never advances and you will repeatedly see CQE1.
                     └─────────────────┘            └─────────────────┘
                             │                           │
                             Shared with Kernel          No longer shared
+                ```
 
-
-                            what is ring_fd (ring File Discriptor) ?
+                            ## what is ring_fd (ring File Discriptor) ?
                                 -> it is an notificaion path between user program and kernel
 
                                     1. YOU: "Hey Kernel, do these 100 packets" → Submit to SQ
@@ -1452,7 +1452,7 @@ Without `cqe_seen()` the head never advances and you will repeatedly see CQE1.
                                     5. YOU: [Wakes up!] "Ah! ring_fd rang! Let me check results in CQ"
 
                             
-                            what  is pooling ?
+                            ## what  is pooling ?
                                 -> it is task frequent checker used by user program side.
 
                                     1. YOU: "Hey Kernel, do these 100 packets" → Submit to SQ
@@ -1465,7 +1465,7 @@ Without `cqe_seen()` the head never advances and you will repeatedly see CQE1.
                                 -> due to checking frequently it is faster than (ring_fd) but waste cpu.
 
                             
-                            [NOTE]
+                            ## [NOTE]
                                 -> scanner use pooling
                         
     -> step 1 (clean up process)
@@ -1480,20 +1480,20 @@ Without `cqe_seen()` the head never advances and you will repeatedly see CQE1.
     -> step 3 (close special file)
         -> closes the ring_fd file descriptor.
 
-    Without cleanup (memory leak)
+    ## Without cleanup (memory leak)
         Thread 1: Creates ring (10MB) → Exits (10MB leaked!)
         Thread 2: Creates ring (10MB) → Exits (10MB leaked!)
         Thread 3: Creates ring (10MB) → Exits (10MB leaked!)
         Scan 100 times → 1000MB LEAKED! 💥
 
-    With cleanup (no memory leak)
+    ## With cleanup (no memory leak)
         Thread 1: Creates ring (10MB) → Exits → Frees (0MB)
         Thread 2: Creates ring (10MB) → Exits → Frees (0MB)
         Thread 3: Creates ring (10MB) → Exits → Frees (0MB)
         Scan 100 times → Clean every time! ✅
 
-    Memory areas freed
-
+    ## Memory areas freed
+        ```
             ┌─────────────────────────────────────┐
             │ Before io_uring_queue_exit():       │
             │                                     │
@@ -1519,7 +1519,7 @@ Without `cqe_seen()` the head never advances and you will repeatedly see CQE1.
             │ │ (SQ/CQ GONE!)                   │ │
             │ └─────────────────────────────────┘ │
             └─────────────────────────────────────┘
-
+        ```
 
 
 
