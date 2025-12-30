@@ -1291,5 +1291,137 @@ Example:
 
 ---
 
+# io_uring_cqe_seen() — System-level reference
+
+A compact, GitHub-friendly reference for `io_uring_cqe_seen()` explaining why it's required, how it advances the CQ head, safe usage patterns, and common pitfalls.
+
+---
+
+## 1. What `io_uring_cqe_seen()` does
+
+- Marks a completion queue entry (CQE) as consumed/seen by the application.
+- Advances the CQ head so the kernel and application can reuse that slot.
+- MUST be called after you finish processing a CQE; otherwise the same completion will be returned again.
+
+Prototype (conceptual):
+```c
+void io_uring_cqe_seen(struct io_uring *ring, struct io_uring_cqe *cqe);
+```
+
+Effect:
+- Advances the completion queue head pointer.
+- Frees the CQ slot for future completions.
+- Prevents repeatedly reading the same CQE.
+
+---
+
+## 2. Why it's critical
+
+The CQ is a circular buffer of completions. When the kernel writes a CQE it remains at the head until the application acknowledges it. If you fail to call `io_uring_cqe_seen()` after processing:
+
+- The head doesn't advance.
+- Subsequent `io_uring_wait_cqe()` / `io_uring_peek_cqe()` calls will return the same CQE again.
+- Your event loop may repeatedly process the same completion leading to infinite loops or duplicate handling.
+
+---
+
+## 3. Correct usage pattern
+
+Always follow this general sequence:
+
+1. Wait / peek for a completion
+2. Inspect the CQE (check `cqe->res`, get user data)
+3. Process result (log, free buffers, update state)
+4. Call `io_uring_cqe_seen(ring, cqe)`
+
+Example (blocking wait):
+```c
+struct io_uring_cqe *cqe;
+int ret = io_uring_wait_cqe(&ring, &cqe);
+if (ret == 0) {
+    // 1) inspect
+    void *ctx = io_uring_cqe_get_data(cqe);
+    int res = cqe->res;
+
+    // 2) handle result (check res, release buffer, etc.)
+    handle_completion(ctx, res);
+
+    // 3) acknowledge completion
+    io_uring_cqe_seen(&ring, cqe);
+}
+```
+
+Example (peek/poll loop):
+```c
+struct io_uring_cqe *cqe;
+int ret = io_uring_peek_cqe(&ring, &cqe);
+if (ret == 0) {
+    process(cqe);
+    io_uring_cqe_seen(&ring, cqe);
+}
+```
+
+Notes:
+- It is safe and recommended to read `cqe->res` and `user_data` before calling `io_uring_cqe_seen()`.
+- Call `io_uring_cqe_seen()` even for failed operations so the queue can progress.
+
+---
+
+## 4. Visual representation (before / after)
+
+BEFORE processing:
+```
+Completion Queue: [CQE1][CQE2][CQE3][  ][  ][  ]
+                   ↑
+               Next to read
+```
+
+After io_uring_wait_cqe() returns CQE1:
+```
+You received: CQE1
+Queue still:   [CQE1][CQE2][CQE3][  ][  ][  ]
+               ↑
+           still points to CQE1
+```
+
+After io_uring_cqe_seen(ring, CQE1):
+```
+Queue now:     [  ][CQE2][CQE3][  ][  ][  ]
+                 ↑
+              now points to CQE2
+```
+
+Without `cqe_seen()` the head never advances and you will repeatedly see CQE1.
+
+---
+
+## 5. Edge cases & best practices
+
+- Always call `io_uring_cqe_seen()` even on errors, timeouts, or when aborting a request — otherwise completions back up.
+- If you return early from the processing path (e.g., due to `terminate_flag`), still acknowledge the CQE or drain the ring.
+- Do not call `io_uring_cqe_seen()` on a CQE pointer that you didn't obtain from the ring — only acknowledge real completions.
+- For batched processing, it's fine to call `io_uring_cqe_seen()` as you handle each CQE; you do not need to wait to acknowledge multiple CQEs at once.
+- After calling `io_uring_cqe_seen()`, the `cqe` pointer should be considered invalid — do not access it afterward.
+
+---
+
+## 6. Common pitfalls
+
+- Forgetting to call `io_uring_cqe_seen()` → repeated completions / infinite loops.
+- Calling `io_uring_cqe_seen()` before you read `cqe->res` or `user_data` → you may lose the information needed to process the completion.
+- Not acknowledging CQEs on shutdown or error paths → delayed resource reclamation and possible stalls.
+
+---
+
+## 7. Quick checklist
+
+- [ ] Read `cqe->res` and any `user_data` before acknowledging.
+- [ ] Call `io_uring_cqe_seen(ring, cqe)` after handling each CQE.
+- [ ] Acknowledge CQEs in error/termination paths as well.
+- [ ] Do not access the `cqe` after calling `io_uring_cqe_seen()`.
+- [ ] Make sure loops that wait/peek for CQEs include termination checks so you can drain and acknowledge pending CQEs on shutdown.
+
+---
+
 
 
