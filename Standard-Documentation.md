@@ -123,7 +123,7 @@ Kernel view (kernel virtual addresses):
 │ Kernel sees the SAME SQ/CQ buffers      │
 │ (accessed using kernel virtual addresses)│
 └─────────────────────────────────────────┘
-
+```
 Important indices
 -----------------
 - ring.sq.head — primarily maintained by user (which slots have been submitted)
