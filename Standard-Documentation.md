@@ -1210,10 +1210,31 @@ Advantages:
 
 Visual:
 ```
-Prepare SQE:   [SQE.user_data = ptrA]  [SQE.user_data = ptrB]
-Kernel sends:  (uses buffers)
-Completions:   [CQE.user_data = ptrA]  [CQE.user_data = ptrB]
-Consume:       io_uring_cqe_get_data -> ptrA / ptrB
+[BUFFER POOL]
+┌─────────────┐
+│ Buffer A    │  ← io_uring_sqe_set_data(sqe1, Buffer A)
+│ Buffer B    │  ← io_uring_sqe_set_data(sqe2, Buffer B)
+│ Buffer C    │  ← io_uring_sqe_set_data(sqe3, Buffer C)
+└─────────────┘
+
+[KERNEL SENDS]
+┌──────────────┐
+│ Send Port 80  │  (uses Buffer A)
+│ Send Port 22  │  (uses Buffer B)
+│ Send Port 443 │  (uses Buffer C)
+└──────────────┘
+
+[COMPLETIONS]
+┌──────────────┐
+│ Port 80 done  │  → io_uring_cqe_get_data(cqe) == Buffer A
+│ Port 22 done  │  → io_uring_cqe_get_data(cqe) == Buffer B
+│ Port 443 done │  → io_uring_cqe_get_data(cqe) == Buffer C
+└──────────────┘
+
+[RETURN TO POOL]
+pool.release(Buffer A)
+pool.release(Buffer B)
+pool.release(Buffer C)
 ```
 
 ---
