@@ -706,3 +706,201 @@ That allows the scanner to stop promptly and free resources.
 
 ---
 
+# io_uring_peek_cqe() — System-level reference
+
+A concise, GitHub-friendly reference for `io_uring_peek_cqe()` used in a high-performance scanner. Covers non-blocking completion checks, polling patterns, return codes, multi-ring handling, and performance implications.
+
+---
+
+## 1. What `io_uring_peek_cqe()` does
+
+- Checks for a completion queue entry (CQE) without blocking.
+- Intended for tight polling loops where you want to avoid syscalls.
+- Returns immediately:
+  - 0 when a CQE is available (success).
+  - -EAGAIN when no completion is present (normal).
+  - Other negative values indicate errors.
+
+High-level behavior:
+1. Read a memory location (CQ tail/head) to see if a completion exists.
+2. If present, return a pointer to the CQE for processing.
+3. No syscall is performed when there is no completion — only memory reads.
+
+---
+
+## 2. Basic usage patterns
+
+Main receive loop (peek, process, acknowledge):
+```c
+struct io_uring_cqe *cqe;
+if (io_uring_peek_cqe(&ring, &cqe) == 0) {
+    // Packet received — process it
+    int bytes = cqe->res;
+    process_packet(...);
+    io_uring_cqe_seen(&ring, cqe); // acknowledge completion
+} else {
+    // No packet yet — continue loop or do other work
+}
+```
+
+ARP send completion loop (wait-with-polling + sleep):
+```c
+int processed = 0;
+while (processed < submitted && !terminate_flag) {
+    struct io_uring_cqe *cqe;
+    if (io_uring_peek_cqe(ring, &cqe) == 0) {
+        // Send completed
+        if (cqe->res < 0) {
+            std::cerr << "ARP send failed: " << strerror(-cqe->res) << "\n";
+        }
+        io_uring_cqe_seen(ring, cqe);
+        processed++;
+    } else {
+        // No completion yet — back off a bit to avoid busy-spin
+        std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+    }
+}
+```
+
+---
+
+## 3. What `peek_cqe()` actually does (conceptual)
+
+CQ memory layout (conceptual):
+```
+CQ Ring:
+[ Result1 ][ Result2 ][ Empty ] ...
+            ^
+            tail/head pointer checked by peek_cqe()
+```
+
+Pseudo-implementation:
+```c
+int io_uring_peek_cqe(struct io_uring *ring, struct io_uring_cqe **cqe_ptr) {
+    if (ring->cq.khead != ring->cq.ktail) {
+        *cqe_ptr = &ring->cq.cqes[ring->cq.khead & ring->cq.kring_mask];
+        return 0;   // completion found
+    }
+    return -EAGAIN; // no completion, no syscall
+}
+```
+- Important: this is a memory-only check — no syscall when no completions exist.
+
+---
+
+## 4. Wait-mode vs Peek-mode (latency vs CPU)
+
+- Wait mode (blocking): sleep until a completion arrives → higher latency when used incorrectly (example: 10 ms).
+- Peek mode (polling): check frequently (example: every 1 ms) → lower latency but needs controlled backoff to avoid CPU burn.
+- Scanner typical compromise: short sleep between peeks (e.g., 100–1000 µs) depending on load.
+
+---
+
+## 5. Monitoring multiple rings
+
+Typical scanner uses separate rings for different purposes:
+- send_ring: completions for send operations
+- recv_ring: completions for receive operations
+
+Use `io_uring_peek_cqe()` on each ring without blocking, so you can:
+- Handle send completions (free buffers, check errors).
+- Handle receive completions (process packets, resubmit receives).
+- Avoid being blocked waiting on one ring while the other has work.
+
+Pattern:
+```c
+// check send ring
+if (io_uring_peek_cqe(send_ring, &cqe) == 0) { handle_send(cqe); io_uring_cqe_seen(send_ring, cqe); }
+
+// check recv ring
+if (io_uring_peek_cqe(recv_ring, &cqe) == 0) { handle_recv(cqe); io_uring_cqe_seen(recv_ring, cqe); }
+```
+
+---
+
+## 6. Pooling loop (common scanner pattern)
+
+A typical polling loop that processes CQEs, checks timeouts, resubmits receives, and yields CPU:
+```c
+while (!port_states.empty() && !terminate_flag) {
+    struct io_uring_cqe *cqe;
+
+    // 1) Non-blocking peek + process
+    if (io_uring_peek_cqe(&ring, &cqe) == 0) {
+        process_packet(cqe);
+        io_uring_cqe_seen(&ring, cqe);
+
+        // Immediately resubmit receive
+        io_uring_prep_recvmsg(...);
+        io_uring_submit(&ring);
+    }
+
+    // 2) Check port/timeouts
+    check_port_timeouts();
+
+    // 3) Tiny sleep to avoid 100% CPU
+    std::this_thread::sleep_for(std::chrono::microseconds(1000));
+}
+```
+
+---
+
+## 7. Return codes — how to interpret them
+
+- 0: success — `cqe` now points to completion data. Use `cqe->res` and `io_uring_cqe_get_data(cqe)`.
+- -EAGAIN: no completion yet — not an error, just retry after a small delay or handle other work.
+- other negative: a real error (ring corruption, misuse). Log and handle:
+```c
+int ret = io_uring_peek_cqe(&ring, &cqe);
+if (ret < 0 && ret != -EAGAIN) {
+    std::cerr << "peek_cqe error: " << strerror(-ret) << "\n";
+    // take remedial action
+}
+```
+
+---
+
+## 8. Performance implications
+
+1. Traditional (select/poll):
+   - Each check usually invokes a syscall even if no data is ready → high syscall overhead.
+
+2. `io_uring_peek_cqe()` approach:
+   - Checking for completions is a memory read — zero syscall when idle.
+   - Allows frequent checks (low latency) with minimal syscall cost.
+   - Use short sleeps/backoff to balance latency vs CPU.
+
+Benefits:
+- Zero-syscall completion checks when idle.
+- Non-blocking: can send and receive concurrently.
+- Lower latency (ms-level checks vs longer waits).
+- CPU-efficient if small sleeps are used when idle.
+- Scales to multiple rings.
+
+---
+
+## 9. Practical advice & pitfalls
+
+- Always call `io_uring_cqe_seen()` after processing a CQE to advance the head and free CQ slots.
+- Avoid busy-spin: add micro-sleeps (100–1000 µs) when no work is available.
+- Tune sleep/backoff according to environment and latency requirements.
+- Monitor `cqe->res` for per-request errors and act accordingly (release buffers, log error).
+- When monitoring multiple rings, check all rings each iteration to avoid starving any ring.
+- If you need blocking waits, use `io_uring_wait_cqe()` or hybrid approaches — but beware of increased latency for other tasks.
+
+---
+
+## 10. Quick checklist when adding peek-based handling
+
+- [ ] Use `io_uring_peek_cqe()` for non-blocking checks.
+- [ ] Always call `io_uring_cqe_seen()` after processing.
+- [ ] Add short backoff to avoid busy CPU loops.
+- [ ] Check `cqe->res` for errors and release buffers if needed.
+- [ ] Check all relevant rings each loop iteration.
+- [ ] Add termination checks (`terminate_flag`) in loops.
+
+---
+
+If you want, I can:
+- Append this as a new section to the earlier `io_uring_submit()` document, or
+- Produce a single README combining both `submit()` and `peek_cqe()` with cross-references and example code that compiles.
