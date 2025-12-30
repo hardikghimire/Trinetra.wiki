@@ -64,10 +64,10 @@ Typical syscall flow:
 
 ASCII diagram:
 ```
-┌─────────────────┐      knock      ┌─────────────────┐
-│  User Program   │ ─────────────▶ │     Kernel      │
-│   (user space)  │ ◀──────────── ─│   (kernel)      │
-└─────────────────┘                └─────────────────┘
+┌─────────────────┐      knock       ┌─────────────────┐
+│  User Program   │ ─────────────▶  │     Kernel      │
+│   (user space)  │ ◀─────────────  │   (kernel)      │
+└─────────────────┘                  └─────────────────┘
 ```
 
 ---
@@ -129,7 +129,3 @@ Disk  ━━━━━━━━━━━━━━━▶  Network (via DMA)
 - Use non-blocking + event-driven/asynchronous I/O in servers or programs that must handle many concurrent operations efficiently.
 - Use `mmap` when you want to treat file data like memory and avoid explicit read/write calls.
 - Use `sendfile` or DMA-based techniques when transferring large file data to a socket and you want to minimize copies and CPU overhead.
-
----
-
-If you want, I can convert this into a repository README, Gist, or add code examples for epoll/kqueue/libuv based async I/O.
