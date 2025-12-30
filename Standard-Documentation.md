@@ -1423,5 +1423,75 @@ Without `cqe_seen()` the head never advances and you will repeatedly see CQE1.
 
 ---
 
+11. io_uring_cqe_seen()
+
+- Marks a CQE as seen/consumed
+- Called after processing a completion
+
+[NOTE]:
+- io_uring_cqe_seen(): "I have seen it, move to next."
+
+IO_URING two queues:
+
+- SQ (submit queue) -> to do list
+- CQ (completion queue) -> done list
+
+    // Kernel adds to CQ when task completes
+        [Kernel] → CQ: "Here's a completion!"
+
+        // You read from CQ
+        io_uring_wait_cqe(ring, &cqe);  // Get next completion
+
+        // You MUST mark it as seen!
+        io_uring_cqe_seen(ring, cqe);   // "I've processed this!"
+
+        // Otherwise: Next time you check, SAME completion!
+
+[NOTE]:
+- io_uring_cqe_seen() is critical to prevent infinite processing of the same completion.
+
+Without cqe_seen():
+
+        while (true) {
+            io_uring_wait_cqe(ring, &cqe);  // Get completion
+            process(cqe);                    // Process it
+            
+            // FORGOT: io_uring_cqe_seen(ring, cqe);
+            
+            // Next loop: Gets SAME completion!
+            // Processes SAME thing again!
+            // Infinite loop
+        }
+
+With cqe_seen():
+
+        while (!done) {
+            io_uring_wait_cqe(ring, &cqe);  // Get completion
+            process(cqe);                    // Process it
+            io_uring_cqe_seen(ring, cqe);   // "I'm done with this!"
+            
+            // Next loop: Gets NEXT completion!
+        }
+
+Visual Representation:
+
+            BEFORE PROCESSING:
+            Completion Queue: [CQE1][CQE2][CQE3][  ][  ][  ]
+                                ↑
+                            Next to read
+
+            AFTER io_uring_wait_cqe():
+            You get: CQE1
+            Queue still: [CQE1][CQE2][CQE3][  ][  ][  ]
+                                ↑
+                            Still points to CQE1!
+
+            AFTER io_uring_cqe_seen():
+            Queue now: [  ][CQE2][CQE3][  ][  ][  ]
+                              ↑
+                            Now points to CQE2!
+
+            Without cqe_seen(): pointer stays at CQE1 forever.
+            With cqe_seen(): pointer moves to CQE2.
 
 
