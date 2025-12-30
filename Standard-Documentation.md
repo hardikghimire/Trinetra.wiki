@@ -431,6 +431,8 @@ for (int i = 0; i < 1000; i++) {
 }
 ```
 -> Completions arrive...
+
 -> Which buffer to free? NO IDEA!
+
 -> 1000 buffers LEAKED!
 ```
