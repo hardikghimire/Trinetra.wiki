@@ -1496,8 +1496,7 @@ Visual Representation:
 
 ---
 
-
-## 12. io_uring_queue_exit()
+12. io_uring_queue_exit()
 
 - Used to clean up and exit io_uring rings
 - Called in multiple locations for cleanup
@@ -1517,7 +1516,7 @@ Before exit:                  After exit:
 
 ---
 
-### What is ring_fd (ring file descriptor)?
+What is ring_fd (ring file descriptor)?
 
 - It is a notification path between user program and kernel
 - Example flow:
@@ -1529,7 +1528,7 @@ Before exit:                  After exit:
 
 ---
 
-### What is polling?
+What is polling?
 
 - It is a frequent checker used by the user program side
 - Example flow:
@@ -1546,7 +1545,7 @@ Before exit:                  After exit:
 
 ---
 
-### Cleanup Process
+Cleanup Process
 
 - Step 1: Kernel marks ring as closed  
   - No new operations accepted  
@@ -1561,14 +1560,14 @@ Before exit:                  After exit:
 
 ---
 
-### Without cleanup (memory leak)
+Without cleanup (memory leak)
 
 - Thread 1: Creates ring (10MB) → Exits (10MB leaked!)
 - Thread 2: Creates ring (10MB) → Exits (10MB leaked!)
 - Thread 3: Creates ring (10MB) → Exits (10MB leaked!)
 - Scan 100 times → 1000MB leaked! 💥
 
-### With cleanup (no memory leak)
+With cleanup (no memory leak)
 
 - Thread 1: Creates ring (10MB) → Exits → Frees (0MB)
 - Thread 2: Creates ring (10MB) → Exits → Frees (0MB)
@@ -1577,7 +1576,7 @@ Before exit:                  After exit:
 
 ---
 
-### Memory Areas Freed
+Memory Areas Freed
 
 Before io_uring_queue_exit():
 - Your Virtual Memory Space:
