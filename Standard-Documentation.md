@@ -162,24 +162,24 @@ Final notes
 
     SQ Ring Buffer (Empty Forms Rack):
 ```
-    ┌────────────┬────────────┬────────────┬────────────┐
-    │ Form Slot 0│ Form Slot 1│ Form Slot 2│ Form Slot 3│
-    │ [  EMPTY  ]│ [  EMPTY  ]│ [  EMPTY  ]│ [  EMPTY  ]│
-    └────────────┴────────────┴────────────┴────────────┘
-                ↑
-                io_uring_get_sqe() gives you this pointer
-                "Here, fill out Form Slot 1"
+┌────────────┬────────────┬────────────┬────────────┐
+│ Form Slot 0│ Form Slot 1│ Form Slot 2│ Form Slot 3│
+│ [  EMPTY  ]│ [  EMPTY  ]│ [  EMPTY  ]│ [  EMPTY  ]│
+└────────────┴────────────┴────────────┴────────────┘
+            ↑
+            io_uring_get_sqe() gives you this pointer
+            "Here, fill out Form Slot 1"
 
-    SQ Ring Buffer (After filling):
-    ┌─────────────────────────────────┬─────────────────────────────────┐
-    │ Slot 0:                         │ Slot 1:                         │
-    │ Operation: SEND                 │ Operation: SEND                 │
-    │ To: 192.168.1.1:80              │ To: 192.168.1.1:443             │
-    │ Packet: TCP SYN                 │ Packet: TCP SYN                 │
-    │ Buffer: 0x7f8a1b2c3d            │ Buffer: 0x7f8a1b2c4e            │
-    └─────────────────────────────────┴─────────────────────────────────┘
-            ↑                                    ↑
-            scanner filled this!                  scanner filled this!
+SQ Ring Buffer (After filling):
+┌─────────────────────────────────┬─────────────────────────────────┐
+│ Slot 0:                         │ Slot 1:                         │
+│ Operation: SEND                 │ Operation: SEND                 │
+│ To: 192.168.1.1:80              │ To: 192.168.1.1:443             │
+│ Packet: TCP SYN                 │ Packet: TCP SYN                 │
+│ Buffer: 0x7f8a1b2c3d            │ Buffer: 0x7f8a1b2c4e            │
+└─────────────────────────────────┴─────────────────────────────────┘
+        ↑                                ↑
+        scanner filled this!             scanner filled this!
 
 ```
 
