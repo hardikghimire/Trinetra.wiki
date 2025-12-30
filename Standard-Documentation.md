@@ -1444,53 +1444,53 @@ Without `cqe_seen()` the head never advances and you will repeatedly see CQE1.
 ```
 
 ## what is ring_fd (ring File Discriptor) ?
-- it is an notificaion path between user program and kernel
+ - it is an notificaion path between user program and kernel
 
-- YOU: "Hey Kernel, do these 100 packets" → Submit to SQ
-- YOU: "Now I'll sleep until you're done" → sleep() or poll(ring_fd)
-- KERNEL: [Processes 100 packets...] → Finished!
-- KERNEL: Rings the ring_fd BELL! 🔔 (Sends notification)
-- YOU: [Wakes up!] "Ah! ring_fd rang! Let me check results in CQ"
+ - YOU: "Hey Kernel, do these 100 packets" → Submit to SQ
+ - YOU: "Now I'll sleep until you're done" → sleep() or poll(ring_fd)
+ - KERNEL: [Processes 100 packets...] → Finished!
+ - KERNEL: Rings the ring_fd BELL! 🔔 (Sends notification)
+ - YOU: [Wakes up!] "Ah! ring_fd rang! Let me check results in CQ"
 
                             
 ## what  is pooling ?
-- it is task frequent checker used by user program side.
+ - it is task frequent checker used by user program side.
 
-- YOU: "Hey Kernel, do these 100 packets" → Submit to SQ
-- YOU: [Check CQ] "Done? No..." 
-- YOU: [Check CQ in 1ms] "Done? No..."
-- YOU: [Check CQ in 1ms] "Done? YES!"
-- YOU: Process results
-- YOU never sleep! YOU constantly check!
-- due to checking frequently it is faster than (ring_fd) but waste cpu.
+ - YOU: "Hey Kernel, do these 100 packets" → Submit to SQ
+ - YOU: [Check CQ] "Done? No..." 
+ - YOU: [Check CQ in 1ms] "Done? No..."
+ - YOU: [Check CQ in 1ms] "Done? YES!"
+ - YOU: Process results
+ - YOU never sleep! YOU constantly check!
+ - due to checking frequently it is faster than (ring_fd) but waste cpu.
 
                             
 ## [NOTE]
-- scanner use pooling
+  - scanner use pooling
                         
 ## step 1 (clean up process)
-    - kernel marks ring as closed.
-    - no new operations accepted.
-    - completes pending operations.
+  - kernel marks ring as closed.
+  - no new operations accepted.
+  - completes pending operations.
     
 ## step 2 (free shared memory)
-    - unmaps the SQ/CQ ring buffers.
-    - return memory to system.
+  - unmaps the SQ/CQ ring buffers.
+  - return memory to system.
 
 ## step 3 (close special file)
-    - closes the ring_fd file descriptor.
+  - closes the ring_fd file descriptor.
 
 ## Without cleanup (memory leak)
-    - Thread 1: Creates ring (10MB) → Exits (10MB leaked!)
-    - Thread 2: Creates ring (10MB) → Exits (10MB leaked!)
-    - Thread 3: Creates ring (10MB) → Exits (10MB leaked!)
-    - Scan 100 times → 1000MB LEAKED! 💥
+  - Thread 1: Creates ring (10MB) → Exits (10MB leaked!)
+  - Thread 2: Creates ring (10MB) → Exits (10MB leaked!)
+  - Thread 3: Creates ring (10MB) → Exits (10MB leaked!)
+  - Scan 100 times → 1000MB LEAKED! 💥
 
 ## With cleanup (no memory leak)
-    - Thread 1: Creates ring (10MB) → Exits → Frees (0MB)
-    - Thread 2: Creates ring (10MB) → Exits → Frees (0MB)
-    - Thread 3: Creates ring (10MB) → Exits → Frees (0MB)
-    - Scan 100 times → Clean every time! ✅
+  - Thread 1: Creates ring (10MB) → Exits → Frees (0MB)
+  - Thread 2: Creates ring (10MB) → Exits → Frees (0MB)
+  - Thread 3: Creates ring (10MB) → Exits → Frees (0MB)
+  - Scan 100 times → Clean every time! ✅
 
 ## Memory areas freed
 ```
