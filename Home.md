@@ -474,9 +474,6 @@ Notes:
 - mac-vendor.txt
   - OUI -> vendor mappings used by get_mac_vendor() and loaded at startup for lookups.
 
-- info.html
-  - Detailed human-facing manual with many examples, explanations of scanning types, checksum manipulations, byte/bit/pattern attack descriptions, payload & TFO guidance, NOP alignment explanation, and sample tcpdump/wireshark logs. This HTML is included as a user manual.
-
 ---
 
 10 — Output formats & enrichment
