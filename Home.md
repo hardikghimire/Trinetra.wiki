@@ -287,8 +287,8 @@ Parsed options (as implemented in main.cpp, option_handlers, scan_type_map):
   - --ack-scan, -sA        → ACK
   - --null-scan, -sN       → NULL
   - --xmas-scan, -sX       → XMAS
-  - --window-scan, -sW     → WINDOW
-  - --maimon-scan, -sM     → MAIMON
+  - --window-scan, -sW     → ACK (Response with positive windows size in rst packet means "open" , If zero means "closed"
+  - --maimon-scan, -sM     → FIN+ACK
   - --cwr-scan, -sCW       → CWR
   - --ece-scan, -sE        → ECE
   - --urg-scan, -sUG       → URG
