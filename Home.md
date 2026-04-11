@@ -340,7 +340,12 @@ Parsed options (as implemented in main.cpp, option_handlers, scan_type_map):
 - Scan behavior:
   - -G — grace (state-machine handshake)
   - -p small lists auto-enable `print_individual_closed_filtered` to show closed/filtered details for small scans
-  - --debug packet — enable printing of detailed packet parse info
+
+- Debug Options:
+  - --debug <mode> Enable debug features                                                                                                                   
+         packet   Display detailed packet information
+         rtt      Display RTT (Round Trip Time) calculations
+         wsn      Detect WSN (Window Size Negotiation) inconsistent anomalies
 
 - Public DB:
   - --trial <api-key> — run securitytrails enumeration for a domain (requires domain positional arg)
