@@ -343,9 +343,9 @@ Parsed options (as implemented in main.cpp, option_handlers, scan_type_map):
 
 - Debug Options:
   - --debug <mode> Enable debug features                                                                                                                   
-         packet   Display detailed packet information
-         rtt      Display RTT (Round Trip Time) calculations
-         wsn      Detect WSN (Window Size Negotiation) inconsistent anomalies
+         - packet   Display detailed packet information
+         - rtt      Display RTT (Round Trip Time) calculations
+         - wsn      Detect WSN (Window Size Negotiation) inconsistent anomalies
 
 - Public DB:
   - --trial <api-key> — run securitytrails enumeration for a domain (requires domain positional arg)
