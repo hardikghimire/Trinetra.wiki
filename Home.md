@@ -342,10 +342,10 @@ Parsed options (as implemented in main.cpp, option_handlers, scan_type_map):
   - -p small lists auto-enable `print_individual_closed_filtered` to show closed/filtered details for small scans
 
 - Debug Options:
-  - --debug <mode> Enable debug features
-  - - [packet] ->  Display detailed packet information
-  - - ]rtt] -> Display RTT (Round Trip Time) calculations
-  - - [wsn] -> Detect WSN (Window Size Negotiation) inconsistent anomalies
+  - --debug (mode) Enable debug features
+  - --debug [packet] ->  Display detailed packet information
+  - --debug [rtt] -> Display RTT (Round Trip Time) calculations
+  - --debug [wsn] -> Detect WSN (Window Size Negotiation) inconsistent anomalies
 
 - Public DB:
   - --trial <api-key> — run securitytrails enumeration for a domain (requires domain positional arg)
