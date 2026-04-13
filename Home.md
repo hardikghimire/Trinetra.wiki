@@ -353,10 +353,10 @@ Parsed options (as implemented in main.cpp, option_handlers, scan_type_map):
   - --enum — use internetdb (Shodan InternetDB) to fetch enrichment (when enabled, will iterate unique IPs and call fetch_shodan_info)
 
 - IP fregmentation:
-  - -f [value] | valid range: 22 to 65534
+  - -f [value] — valid range: 22 to 65534
 
 - MTU (Maximum Transmission Unit):
-  - --mtu [value] | valid range: 22 to 64435
+  - --mtu [value] — valid range: 22 to 64435
 
 - Output:
   - -o <file> — write results to file (.txt, .xml, .json, .csv supported)
