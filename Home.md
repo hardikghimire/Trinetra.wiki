@@ -355,6 +355,9 @@ Parsed options (as implemented in main.cpp, option_handlers, scan_type_map):
 - IP fregmentation:
   - -f [value] — valid range: 22 to 65534
 
+        - Reassembly Variations:
+               - --frag ofo : send out-of-order fragments
+
 - MTU (Maximum Transmission Unit):
   - --mtu [value] — valid range: 22 to 64435
 
