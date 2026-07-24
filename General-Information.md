@@ -130,3 +130,14 @@ Disk  ━━━━━━━━━━━━━━━▶  Network (via DMA)
 - Use `mmap` when you want to treat file data like memory and avoid explicit read/write calls.
 - Use `sendfile` or DMA-based techniques when transferring large file data to a socket and you want to minimize copies and CPU overhead.
 
+---
+
+## How this applies to `shiv` (project-tripundra)
+
+This document is background reading for **doc3.txt** (the io_uring mechanism deep-dive) and **doc1.txt** (the full feature reference) — it isn't a shiv feature list itself, but the concepts above map directly onto two distinct I/O designs used in the codebase:
+
+- **The raw-packet scan/discovery path** (scan.cpp, icmp_ping.hpp) is a textbook case of the "asynchronous I/O" model described above: the program issues many sends and receives via io_uring without blocking between them, and gets notified of completions via the CQ rather than waiting on each one — see doc3.txt for the full mechanism.
+- **The version-detection path** (`-sV`, async_io.cpp) instead uses the classic **non-blocking + event-driven** model: a normal `connect()`/`send()`/`recv()`/OpenSSL client stack, made non-blocking and driven by `epoll` rather than io_uring, because it needs a real userspace TCP/TLS connection (something io_uring's raw-socket path in this project isn't set up to provide). This is the same non-blocking/event-loop pattern summarized above, just implemented with `epoll` instead of io_uring's shared-memory ring.
+- Neither path in shiv currently uses `mmap`/`sendfile`/zero-copy DMA for the *scanned* traffic itself (there's no file being transferred) — `mmap` does show up elsewhere in the codebase (utils.cpp, control.cpp) for **reading large input files** (the ports list, services file, IP-range databases) quickly without a read()-per-line syscall, which is the same "treat file data like memory" idea described above, just applied to config/data files rather than network payloads.
+
+If you're new to the codebase, read this doc first for the OS-level vocabulary, then doc3.txt for exactly how shiv wires those concepts into io_uring calls, then doc1.txt for what every resulting CLI feature actually does.
