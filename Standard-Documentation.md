@@ -1505,3 +1505,278 @@ It is task frequent checker used by user program side.
 └─────────────────────────────────────┘
 ```
 
+---
+
+# Important: not everything in shiv uses io_uring
+
+Everything above this point describes the io_uring-based raw-packet path (TCP/UDP port scan, ARP, and the newer ICMP/NDP/SYN discovery sweeps). shiv also has a second, completely separate network I/O engine — the `async_io::Reactor` (async_io.h / async_io.cpp) — used exclusively by the service/version-detection subsystem (`-sV`). It is **epoll-based, not io_uring-based**, and it's worth understanding why, since conflating the two is an easy mistake for anyone reading this codebase for the first time.
+
+Why version detection doesn't use io_uring:
+- The raw-packet path in this project builds its own IP/TCP headers and sends them over `SOCK_RAW`/`AF_PACKET` sockets — there's no kernel-side TCP state machine involved, so io_uring's `sendmsg`/`recvmsg` opcodes are a natural fit: fire a raw datagram, get a raw datagram back.
+- Version detection needs the opposite: a real connected TCP socket (so the kernel handles retransmission, ordering, and the 3-way handshake for you), and for HTTPS ports, a genuine OpenSSL client handshake on top of that socket. That's fundamentally a "drive a userspace protocol state machine across many non-blocking sockets" problem, which is exactly what `epoll` was designed for, and io_uring would only add complexity here (io_uring can drive `connect`/`send`/`recv` too, but this codebase's Reactor predates/doesn't use that, and OpenSSL's blocking-style API doesn't map onto io_uring opcodes without a lot of extra glue).
+
+What the Reactor looks like, in the same terms used above for io_uring:
+
+```
++-----------------------------------------------------------+
+|              async_io::Reactor (epoll-based)              |
+|                                                             |
+|  N worker threads, each owns one EpollShard:               |
+|    - one epoll_fd                                          |
+|    - a mutex-guarded map<fd, Operation>                    |
+|    - a multimap<deadline, fd> for per-stage timeouts        |
+|                                                             |
+|  submit(op) -> round-robins op onto one shard               |
+|  worker_loop(shard):                                        |
+|      epoll_wait(shard.epoll_fd, ..., next_wait_ms(shard))   |
+|      for each ready fd: advance(shard, op, events)          |
+|      sweep_timeouts(shard)   // expire anything overdue     |
++-----------------------------------------------------------+
+```
+
+Per-`Operation` state machine (this replaces the "SQE -> CQE" model above with a classic non-blocking state machine driven by repeated `epoll_wait` wakeups on the same fd):
+
+```
+CONNECTING --(connect() succeeds / EPOLLOUT fires with no SO_ERROR)--> [TLS_HANDSHAKE if TLS] --> SENDING --> RECV_FIRST --> RECV_IDLE --> DONE
+     |                                                                        |                     |              |               |
+     +-- EPOLLERR/EPOLLHUP/timeout --> finish(CONNECT_FAILED) ----------------+                     |              |               |
+                                        finish(TLS_FAILED) <------ SSL_ERROR_SSL/timeout ------------+              |               |
+                                        finish(SEND_FAILED) <----------------------------------------------------- -+               |
+                                        finish(SUCCESS/TIMEOUT) <---------------------------------------------------------------------+
+```
+
+Each stage transition calls `set_deadline()` (a `std::multimap<time_point, fd>` per shard, same shape as `EpollShard::mu`-guarded state) and re-arms the fd for `EPOLLIN` or `EPOLLOUT` via `arm()`, which does `epoll_ctl(EPOLL_CTL_ADD)` and falls back to `EPOLL_CTL_MOD` on `EEXIST`. `sweep_timeouts()` runs once per `worker_loop` iteration and expires anything whose deadline has passed, regardless of whether `epoll_wait` woke up for a different fd — this is the epoll equivalent of doc3's "tick" model for `io_uring_wait_cqe_timeout()`: `next_wait_ms()` computes the epoll timeout as "however long until the soonest deadline," so the shard wakes up in time to expire slow connections even with no socket activity at all.
+
+Adaptive connect-timeout (unique to this Reactor, no io_uring equivalent described above): each shard keeps the last 32 observed connect RTTs (`rtt_samples_ms_`, one `std::deque<int64_t>` per shard). Once at least 5 samples exist, a new connection's connect-stage deadline is `clamp(median(samples) * 4, floor_ms, fixed_timeout_ms)` instead of the flat configured timeout — the same "learn from recent RTTs" idea as `--set-rtt`/port-timeout adaptation in the raw scan path, just computed independently in this reactor.
+
+`run_blocking()` is the bridge back to synchronous-looking call sites (control.cpp's `capture_tcp`/`capture_ssl`): it wraps the caller's own `on_complete` callback with one that also signals a `OneShotSignal`, submits the `Operation` to `shared_reactor()`, and blocks on that signal — interruptibly, polling the global `terminate_flag` every 50ms via `wait_interruptible()` — so Ctrl-C during a version-detection probe doesn't hang the whole scan waiting on a dead connection.
+
+Takeaway for anyone extending this codebase: if you're adding a new raw-packet feature, look at scan.cpp/icmp_ping.hpp and everything above this section — io_uring is the right model. If you're adding something that needs a real TCP/TLS client connection, look at async_io.cpp instead — it is not, and should not become, another io_uring consumer; keep the two I/O engines separate rather than trying to unify them.
+
+---
+
+# Newer io_uring patterns (icmp_ping.hpp): a more modern example than the scanner code above
+
+The original TCP/ARP scanning code in scan.cpp (documented throughout this file) predates a few io_uring usage patterns that the newer host-discovery engines in icmp_ping.hpp adopt. If you're writing new io_uring code in this project, icmp_ping.hpp is the better template to copy from. The differences, concretely:
+
+## 1. IORING_SETUP_SINGLE_ISSUER
+
+```c
+struct io_uring_params p{};
+p.flags = IORING_SETUP_SINGLE_ISSUER;
+io_uring_queue_init_params(depth, &ring, &p);
+```
+
+This tells the kernel that exactly one thread will ever call `io_uring_get_sqe`/`io_uring_submit` on this ring (true for every discovery sweep — each one runs start-to-finish on a single calling thread), which lets the kernel skip some internal locking it would otherwise need for the general multi-submitter case. `scan.cpp`'s older rings use plain `io_uring_queue_init(depth, &ring, 0)` with no such hint. Note this flag needs a reasonably recent kernel/liburing — if `io_uring_queue_init_params` fails where the older `io_uring_queue_init` would have succeeded, that flag is the first thing to check.
+
+## 2. Deliberate SQPOLL avoidance (contrast with --sqpoll)
+
+icmp_ping.hpp's comment is explicit about this trade-off: "We deliberately avoid SQPOLL (needs CAP_SYS_NICE) to stay least-privilege."
+
+This is the opposite default from the raw scan path's `--sqpoll` flag (see doc1.txt section 12): discovery sweeps always poll from userspace (no kernel SQPOLL thread), while the main TCP/UDP scan lets the operator opt into SQPOLL explicitly when they want to trade a dedicated kernel thread (and its extra privilege requirement) for eliminating the submit-side syscall. If you're deciding whether new code should default to SQPOLL or not, follow the icmp_ping.hpp precedent: default off, let the CLI opt in.
+
+## 3. Tagged user_data instead of raw pointers
+
+The scanner code above (`io_uring_sqe_set_data()`/`io_uring_cqe_get_data()`) stores a raw buffer pointer as `user_data`. icmp_ping.hpp instead packs a tag + index into the 64-bit `user_data` field:
+
+```c
+static constexpr uint64_t TAG_SEND_HI = 0x5300000000000000ULL;  // 'S'
+static constexpr uint64_t TAG_RECV_HI = 0x5200000000000000ULL;  // 'R'
+static constexpr uint64_t TAG_HI_MASK = 0xFF00000000000000ULL;
+
+io_uring_sqe_set_data64(sqe, TAG_SEND_HI | static_cast<uint64_t>(host_index));
+io_uring_sqe_set_data64(sqe, TAG_RECV_HI | static_cast<uint64_t>(recv_slot));
+
+// on completion:
+uint64_t ud = io_uring_cqe_get_data64(cqe);
+if ((ud & TAG_HI_MASK) == TAG_SEND_HI) { /* a send finished */ }
+else if ((ud & TAG_HI_MASK) == TAG_RECV_HI) { /* a receive finished */ }
+```
+
+Why this matters: a single CQ in these sweeps carries both send-completions and receive-completions (there's no separate send-ring/recv-ring split like the scanner's older ARP/TCP code). The tag in the top byte lets one drain loop cheaply route each CQE to the right handler without needing a second lookup table, while the low bits are just an array index (host index for sends, fixed receive-slot index for receives) rather than a pointer — cheaper to reason about and impossible to dangle.
+
+## 4. Batched draining with io_uring_peek_batch_cqe
+
+Instead of processing one CQE per `io_uring_wait_cqe_timeout()`/`peek_cqe()` call (the pattern shown throughout this document above), the discovery sweeps drain everything already sitting in the CQ in one pass each time they wake up:
+
+```c
+struct io_uring_cqe* cqe = nullptr;
+int ret = io_uring_wait_cqe_timeout(&ring, &cqe, &ts);
+if (ret < 0 || !cqe) continue;
+
+struct CqeInfo { uint64_t user_data; int32_t bytes; };
+std::array<CqeInfo, 32> batch{};
+size_t n = 0;
+batch[n++] = { io_uring_cqe_get_data64(cqe), cqe->res };
+io_uring_cqe_seen(&ring, cqe);
+
+struct io_uring_cqe* peeked[32];
+unsigned n_peeked = io_uring_peek_batch_cqe(&ring, peeked, 32);
+for (unsigned i = 0; i < n_peeked && n < batch.size(); ++i) {
+    batch[n++] = { io_uring_cqe_get_data64(peeked[i]), peeked[i]->res };
+    io_uring_cqe_seen(&ring, peeked[i]);
+}
+// ... now process the whole `batch` array at once, re-arming receive slots
+//     and setting a single `need_submit` flag, submitted once at the end.
+```
+
+This is strictly an efficiency refinement over the one-CQE-at-a-time pattern documented earlier in this file: `io_uring_wait_cqe_timeout()` blocks until the first completion is ready, then `io_uring_peek_batch_cqe()` grabs up to 32 more that may have piled up in the meantime — in one call, no per-CQE syscall — before the loop does a single `io_uring_submit()` for all the re-armed receive slots at once, rather than one submit per re-arm.
+
+## 5. Graceful ring shutdown: cancel-then-drain
+
+Where the scanner code above simply calls `io_uring_queue_exit()` at the end (see the "io_uring_queue_exit()" section earlier in this file), the discovery sweeps first actively cancel every outstanding receive before tearing the ring down:
+
+```c
+for (unsigned s = 0; s < RECV_SLOTS; ++s) {
+    struct io_uring_sqe* sqe = io_uring_get_sqe(&ring);
+    if (!sqe) break;
+    io_uring_prep_cancel64(sqe, TAG_RECV_HI | static_cast<uint64_t>(s), IORING_ASYNC_CANCEL_ANY);
+    io_uring_sqe_set_data64(sqe, 0);   // don't care about the CQE for the cancel itself
+}
+io_uring_submit(&ring);
+
+struct __kernel_timespec drain_ts{ 0, 30000000L };  // 30ms
+struct io_uring_cqe* cqe = nullptr;
+while (io_uring_wait_cqe_timeout(&ring, &cqe, &drain_ts) == 0 && cqe)
+    io_uring_cqe_seen(&ring, cqe);
+```
+
+`io_uring_prep_cancel64` targets a specific still-outstanding SQE by its `user_data` value (matched via `TAG_RECV_HI | slot`), asking the kernel to cancel it rather than letting it linger. This matters because a `RECVMSG` SQE that's still armed when `io_uring_queue_exit()` runs represents a kernel-side reference to a buffer this process is about to free — cancelling first, then draining whatever CQEs (including the cancellation acks) show up within a short bounded window, avoids relying on `queue_exit()` alone to clean up in-flight state. Any new ring shutdown path added to this project should follow this cancel-then-drain-then-exit sequence rather than calling `io_uring_queue_exit()` directly against a ring with outstanding receives.
+
+## 6. Per-operation context alignment
+
+```c
+struct alignas(64) SendCtx { struct icmphdr hdr; uint8_t pad[8]; sockaddr_in dst; iovec iov; msghdr msg; };
+struct alignas(64) RecvCtx { char buf[RECV_BUF_SIZE]; sockaddr_in src; char cmsg_buf[64]; iovec iov; msghdr msg; };
+```
+
+Both per-send and per-receive contexts are `alignas(64)` (a typical x86-64/ARM64 cache-line size) and heap-allocated as a contiguous array (`std::make_unique<SendCtx[]>(n)`), one per target host for sends and a small fixed pool for receives. The comment in the header is explicit about why: this "avoid[s] any cache-line tearing on concurrent kernel DMA" — since the kernel can read/write these buffers directly while the io_uring operation is in flight, keeping each one on its own cache line avoids false sharing between adjacent structs when multiple operations complete close together in time.
+
+---
+
+# Summary: which engine to use for new code
+
+- Send/receive raw IP/TCP/UDP/ARP packets -> io_uring, the classic pattern documented throughout this file. Reference: scan.cpp.
+- Do a fast, single-issuer batched sweep (ping, NDP, SYN-probe style) -> io_uring with IORING_SETUP_SINGLE_ISSUER + tagged user_data + batched CQE draining. Reference: icmp_ping.hpp (this section).
+- Open a real connected TCP socket, optionally with TLS, and run a userspace protocol (HTTP, service banner probes, etc.) -> epoll via the existing async_io::Reactor; do not build a new io_uring path for this. Reference: async_io.cpp (this section).
+- Do a simple per-hop probe with a small, low-concurrency loop (traceroute-style) -> plain blocking-ish sendto/recvfrom + poll() is fine, io_uring's batching advantages don't matter at this scale. Reference: traceroute.cpp.
+
+---
+
+# RAII, ownership, and clean termination patterns used throughout the codebase
+
+Every raw OS resource in this project — socket fds, io_uring rings, dedicated threads — is wrapped in something with a destructor that releases it, rather than relying on an explicit cleanup call at the end of every function. This matters specifically because of `terminate_flag`: nearly every loop in the io_uring paths checks it and can exit early at almost any point, so cleanup code that only runs "at the bottom of the function" would be skipped constantly. RAII sidesteps that: the destructor runs regardless of *which* early-exit path was taken.
+
+## Small scoped guards (function-local, single resource)
+
+The simplest pattern in the codebase is a tiny locally-defined struct whose only job is one resource's cleanup, constructed right where the resource is acquired:
+
+```c
+int sock = socket(AF_INET, SOCK_DGRAM, 0);
+if (sock < 0) return 0;
+struct SocketGuard {
+    int fd;
+    ~SocketGuard() { if (fd >= 0) close(fd); }
+} guard{sock};
+// ... every return path below this line closes `sock` automatically ...
+```
+
+(`scan.cpp`, `get_local_ip()`.) Note this deliberately is *not* a general-purpose reusable RAII socket wrapper shared across the codebase — it's defined inline, scoped to the one function that needs it, because the codebase's convention is "make the guard as narrow as the resource's actual lifetime," not "build one FdGuard class and use it everywhere." You'll find several of these small function-local guard structs scattered through scan.cpp rather than one shared utility type.
+
+A larger version of the same idea, used where multiple related resources need to be released together and in a specific order:
+
+```c
+struct IcmpIdleRingGuard {
+    struct io_uring* r; bool ok;
+    GlobalRecvCtx* g_recv; uint32_t key;
+    bool key6_valid; IPv6Key key6;
+    ~IcmpIdleRingGuard() {
+        if (g_recv && key != 0)     g_recv->unregister_idle_ring(key);
+        if (g_recv && key6_valid)   g_recv->unregister_idle_ring6(key6);
+        if (ok) io_uring_queue_exit(r);
+    }
+} idle_ring_guard{&idle_ring, idle_ring_ok, g_recv, dest_ip_key,
+                   dest_ip_key6_valid, dest_ip_key6};
+```
+
+(`scan.cpp`, `worker_thread()`.) The ordering inside the destructor matters here: the idle ring is *unregistered* from the shared `GlobalRecvCtx`'s lookup tables (under `idle_ring_mu`) before the ring itself is torn down with `io_uring_queue_exit()` — this avoids a narrow window where another thread could look up this ring by IP key and find it just as it's being destroyed.
+
+## Larger owning structs (rule-of-five, explicitly non-copyable)
+
+For resources that live for the whole scan rather than one function call — the shared send/receive io_uring contexts — the codebase uses full owning structs with deleted copy operations:
+
+```c
+struct GlobalSendCtx {
+    int             sock  = -1;   // owned externally (main), do NOT close here
+    int             sock6 = -1;   // owned externally (main), do NOT close here
+    struct io_uring ring{};
+    bool            valid = false;
+    bool            sqpoll_active = false;
+
+    GlobalSendCtx() = default;
+    ~GlobalSendCtx() { if (valid) io_uring_queue_exit(&ring); }
+    GlobalSendCtx(const GlobalSendCtx&)            = delete;
+    GlobalSendCtx& operator=(const GlobalSendCtx&) = delete;
+};
+```
+
+```c
+struct GlobalRecvCtx {
+    int tcp_sock = -1, icmp_sock = -1, tcp6_sock = -1, icmpv6_sock = -1;
+    struct io_uring ring{};
+    std::thread       reader_thread;
+    std::atomic<bool> reader_started{false};
+    std::atomic<bool> reader_stop{false};
+    bool valid = false;
+    // ... plus per-target moodycamel queues, idle-ring registries, etc.
+
+    ~GlobalRecvCtx() {
+        if (reader_started) {
+            reader_stop.store(true, std::memory_order_release);
+            if (reader_thread.joinable()) reader_thread.join();
+        }
+        if (valid) io_uring_queue_exit(&ring);
+        if (tcp_sock    >= 0) { close(tcp_sock);    tcp_sock    = -1; }
+        if (icmp_sock   >= 0) { close(icmp_sock);   icmp_sock   = -1; }
+        if (tcp6_sock   >= 0) { close(tcp6_sock);   tcp6_sock   = -1; }
+        if (icmpv6_sock >= 0) { close(icmpv6_sock); icmpv6_sock = -1; }
+    }
+    GlobalRecvCtx(const GlobalRecvCtx&)            = delete;
+    GlobalRecvCtx& operator=(const GlobalRecvCtx&) = delete;
+};
+```
+
+Three things worth calling out about `GlobalRecvCtx`'s destructor specifically:
+
+1. **Thread-join-before-ring-teardown ordering.** `GlobalRecvCtx` owns a dedicated `reader_thread` (the "single-reader-thread + per-target queue" design — one thread drains the shared receive ring and fans parsed packets out into per-target `moodycamel::ConcurrentQueue`s). The destructor signals that thread to stop (`reader_stop.store(true)`) and `join()`s it *before* calling `io_uring_queue_exit()` — tearing the ring down first would pull the rug out from under a thread that might still be mid-read against it.
+2. **`sock`/`sock6` in `GlobalSendCtx` are deliberately *not* closed here** — the comment is explicit that those fds are owned by `main()`, not this struct; only the io_uring ring itself is this struct's responsibility. This is a case where the codebase's RAII boundary is drawn narrower than "everything this struct touches" — worth noting if you're extending it, since it'd be an easy mistake to add a `close(sock)` here and cause a double-close against `main()`'s own cleanup.
+3. **Both structs delete their copy constructor/assignment** — this is a `std::unique_ptr`-only ownership model (both are constructed via `init_global_send_ctx()`/an equivalent for recv, which return `std::unique_ptr<GlobalSendCtx>`/`std::unique_ptr<GlobalRecvCtx>`) — the compiler statically prevents an accidental copy that would double-close the underlying ring/sockets when both copies' destructors ran.
+
+## Manual "hard drain" on shutdown — cleaning up in-flight kernel state, not just handles
+
+RAII destructors handle *handles* (fds, ring structures) — but an io_uring ring can also have **SQEs it doesn't own a completion for yet**, and those represent kernel-side references into buffers this process is about to free. Simply calling `io_uring_queue_exit()` against a ring with outstanding operations doesn't wait for them; the codebase instead drains explicitly before teardown wherever operations might still be in flight. Two examples, at different scales:
+
+**Fragmented-send hard drain** (`scan.cpp`, `send_tcp_packets()`), reached even when `terminate_flag` has already been set mid-scan:
+```c
+// Hard drain: reap remaining fragment CQEs even if terminate_flag set.
+while (in_flight > 0) {
+    struct io_uring_cqe* cqe = nullptr;
+    struct __kernel_timespec ts = { .tv_sec = 0, .tv_nsec = 200'000'000 };
+    int ret = io_uring_wait_cqe_timeout(send_ring, &cqe, &ts);
+    if (ret == -ETIME || ret == -EINTR || ret < 0) break;
+    if (!cqe) break;
+    char* buf = static_cast<char*>(io_uring_cqe_get_data(cqe));
+    io_uring_cqe_seen(send_ring, cqe);
+    in_flight--;
+    if (buf) pool.release(buf);
+}
+```
+This loop runs *unconditionally* once the main pipeline loop exits (whether it exited because every fragment was sent, or because `terminate_flag` cut it short) — the point is that `in_flight` SQEs were already submitted to the kernel; abandoning them without reaping their CQEs would both leak the associated pooled buffer (never `release()`d back to `PacketBufferPool`) and leave the ring in a state where `io_uring_queue_exit()` has to forcibly cancel operations it doesn't have accounted for. Bounding each wait to 200ms means a genuinely stuck completion can't hang shutdown forever, but a burst of fragments that complete within a few hundred milliseconds of each other still get reaped cleanly.
+
+**Discovery-sweep cancel-then-drain** (icmp_ping.hpp — see the "newer io_uring patterns" section above for the full code): rather than just waiting for outstanding receives to complete naturally, the discovery sweeps actively `io_uring_prep_cancel64()` every still-armed receive slot first, submit that batch of cancellations, then drain whatever CQEs (completions *and* cancellation acknowledgments) show up within a short bounded window (30ms) before calling `io_uring_queue_exit()`. This is the more thorough version of the same underlying concern as the fragment hard-drain above — the difference is that a discovery sweep's receive slots are *always-armed* (re-submitted after every completion, for the sweep's whole duration) rather than one-shot sends, so there's no natural point where they'd complete on their own; they have to be actively cancelled.
+
+**The general rule this codebase follows, if you're adding a new io_uring consumer**: before calling `io_uring_queue_exit()`, either (a) know your outstanding-SQE count is provably zero, or (b) actively drain/cancel first. Relying on `queue_exit()` alone to clean up a ring with truly in-flight operations is the one pattern this project consistently avoids.
+
+## Emergency cleanup (crash / fatal-signal path)
+
+Everything above handles *normal* shutdown (including `terminate_flag`-driven early exit, which is cooperative). For fatal signals that can't be handled cooperatively — SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE, SIGSYS — the RAII destructors described above won't necessarily run at all (a signal handler doesn't unwind the stack the way a normal return does). For that path, main.cpp keeps a separate, explicit global registry (`global_raw_sockets`, `global_uring_rings`, `global_worker_threads`, all guarded by `global_resources_mutex`) that every long-lived raw socket/ring/thread registers itself into at creation time; the fatal-signal handler calls `emergency_cleanup()`, which walks those global lists and force-closes/detaches everything it finds, before re-raising the signal's default handler. This is a deliberately separate, lower-level safety net from the RAII patterns above — RAII is the primary mechanism for the vast majority of shutdown paths (including Ctrl-C, since `SIGINT` just sets `terminate_flag` and lets the normal cooperative-shutdown/RAII path run), and `emergency_cleanup()` only exists to catch the much narrower case of an actual crash mid-scan. Note `SIGKILL` cannot be caught by any userspace handler at all — nothing in this project (or any other Linux program) can run cleanup code in response to it, which is why §20 of doc1.txt calls out `-G`'s `iptables` RST-blocking rule specifically as something that needs a manual check-and-clean-up if the process is ever killed with `SIGKILL`.
