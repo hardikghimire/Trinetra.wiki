@@ -1,5 +1,3 @@
-# Shiv: Standard Documentation
-
 Shiv is a C++ raw-socket network scanner built around a custom `io_uring` send/receive
 engine, a full Ethernet/IP/TCP/IPv6 header-manipulation stack, an async HTTP/TLS
 service-fingerprinting subsystem, and a Linux-namespace traffic-isolation mode. This
