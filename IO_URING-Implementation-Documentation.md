@@ -1,5 +1,3 @@
-# Shiv: io_uring API Reference
-
 This document is a precise, implementation-grounded reference for every `io_uring` call Project
 Shiva's C++ raw-socket engine actually uses, organized in two halves. Section 1 is a complete,
 standalone explanation of `io_uring` itself — the kernel mechanism, the memory layout, the
