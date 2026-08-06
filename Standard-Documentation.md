@@ -1,1782 +1,1201 @@
-## io_uring Functions Used
----
+# Shiv: Standard Documentation
 
-## overview of the setup and flows:
-
-```
-┌─────────────────────────────────────────────────────────┐
-│                    SETUP PHASE                          │
-│  io_uring_queue_init()  ← Create RINGS                  │
-│  1. SEND Ring: For OUTGOING packets                     │
-│  2. RECEIVE Ring: For INCOMING packets                  │
-│  (Both rings work in PARALLEL)                          │
-└─────────────────┬───────────────────────────────────────┘
-                  │
-  ╔═══════════════╪══════════════════════════════════════╗
-  ║  TWO PARALLEL FLOWS (Both Active Simultaneously)     ║
-  ╠══════════════════════════════════════════════════════╣
-  ║  ╭─────────────────╮       ╭─────────────────╮       ║
-  ║  │   SEND FLOW     │       │  RECEIVE FLOW   │       ║
-  ║  │  (OUTGOING)     │       │  (INCOMING)     │       ║
-  ║  │ 1. get_sqe()    │       │ 1. get_sqe()    │       ║
-  ║  │ 2. prep_sendmsg │       │ 2. prep_recvmsg │       ║
-  ║  │ 3. sqe_set_data │       │ 3. sqe_set_data │       ║
-  ║  │ 4. submit()     │       │ 4. submit()     │       ║
-  ║  ╰───────┬─────────╯       ╰────────┬────────╯       ║
-  ║          │                           │               ║
-  ║          └─────┬─────────────────┬───┘               ║
-  ╚════════════════│═════════════════│═══════════════════╝
-                   │                 │
-                   ▼                 ▼
-  ┌─────────────────────────────────────────────────────┐
-  │         KERNEL PROCESSES BOTH REQUESTS              │
-  │  • SEND: Transmits packets to network               │
-  │  • RECEIVE: Waits for incoming packets              │
-  │  → Stores results in COMPLETION QUEUE (CQ)          │
-  └─────────────────────────────────────────────────────┘
-```
-
-# io_uring_queue_init()
-
-A concise guide to what io_uring queue initialization does and how it looks in memory.
-
-Summary
--------
-io_uring_queue_init() sets up two shared ring buffers (Submission Queue = SQ, Completion Queue = CQ) that live in user-space virtual memory but are also accessible by the kernel. This avoids repeated slow syscall overhead by letting user and kernel communicate via shared memory (fast path).
-
-Visual before/after
--------------------
-    BEFORE:           AFTER io_uring_queue_init():
-    ┌─────────┐       ┌─────────┐    ╔══════════╗
-    │  You    │       │  You    │    ║  Kernel  ║
-    │ (User)  │ <───> │ (User)  │    ║          ║
-    │         │       │         │    ║          ║
-    │ Memory  │       │ [SQ]    │────║[SQ Head] ║
-    │         │       │ [CQ]    │<───║[CQ Tail] ║
-    └─────────┘       └─────────┘    ╚══════════╝
-        │                  │              │
-        Slow:              │              │
-        System Calls       │              │
-        Every Time!        Fast:          │
-                        Shared Memory!    │
-                        (Like a           │
-                        Notebook)         │
-
-What the rings are
-------------------
-- SQ (Submission Queue): your program writes requests here (e.g., "send packet to port X"). Kernel reads them.
-- CQ (Completion Queue): kernel writes completions here (e.g., "port X: got RST"). Your program reads them.
-- Both live in user-space virtual memory but map to kernel-space structures so kernel can update indices directly.
-
-Example code locations
-----------------------
-Found in functions:
-- receive_response()
-- thread_worker()
-
-Typical setup snippet
----------------------
-    struct io_uring ring;
-    size_t queue_depth;
-
-    if (rcv_uring_depth > 0) {
-        queue_depth = rcv_uring_depth;
-    } else {
-        queue_depth = std::min<size_t>(128, std::max<size_t>(32, ports.size() / 4));
-    }
-
-    if (io_uring_queue_init(queue_depth, &ring, 0) < 0) {
-        // handle error
-    }
-
-How queue_depth is chosen (examples)
------------------------------------
-- If scanning 1000 ports:
-    ports.size() = 1000
-    ports.size() / 4 = 250
-    queue_depth = std::min(128, std::max(32, 250)) = 128
-    -> the SQ/CQ can hold 128 entries
-
-- If scanning 50 ports:
-    ports.size() = 50
-    ports.size() / 4 = 12 (integer division)
-    queue_depth = std::min(128, std::max(32, 12)) = 32
-    -> the SQ/CQ can hold 32 entries
-
-Memory layout after init
-------------------------
-Your program's virtual memory (user-space):
-```
-┌─────────────────────────────────────────┐
-│ Your Code & Data                        │
-├─────────────────────────────────────────┤
-│ SQ Ring Buffer (N entries)              │ ← you write SQ entries here
-│ Each entry: "Send packet to port X"     │
-├─────────────────────────────────────────┤
-│ CQ Ring Buffer (N entries)              │ ← kernel writes completions here
-│ Each entry: "Port X: Got RST response"  │
-└─────────────────────────────────────────┘
-    ↑
-    │ Mapped to same physical memory
-    ↓
-Kernel view (kernel virtual addresses):
-┌─────────────────────────────────────────┐
-│ Kernel sees the SAME SQ/CQ buffers      │
-│ (accessed using kernel virtual addresses)│
-└─────────────────────────────────────────┘
-```
-Important indices
------------------
-- ring.sq.head — primarily maintained by user (which slots have been submitted)
-- ring.cq.tail — updated by kernel (which completions are available)
-
-Per-thread rings (why threads create their own)
------------------------------------------------
-In the code each worker thread often initializes its own io_uring instance:
-
-    for (int i = 0; i < config.num_threads; ++i) {
-        thread_worker(...) {
-            struct io_uring send_ring;
-            io_uring_queue_init(actual_send_depth, &send_ring, 0);
-            // This thread now has its own "fast lane"!
-        }
-    }
-
-Reasoning:
-- If multiple threads each have their own SQ/CQ, they can submit and reap completions without synchronizing on a single shared ring.
-- Example split:
-    Thread 1: scans 192.168.1.1-50 → its SQ/CQ
-    Thread 2: scans 192.168.1.51-100 → its SQ/CQ
-    Thread 3: scans 192.168.1.101-150 → its SQ/CQ
-- Because each thread touches its own ring, you avoid locking contention — each thread operates independently.
-
-Final notes
------------
-- io_uring moves many operations from syscall-heavy paths into shared-memory coordination, making high-throughput I/O (or packet submission) much faster.
-- Choose queue_depth according to workload: larger for higher concurrency, but bounded to reasonable defaults (here: min 32, max 128).
-
-# io_uring_get_sqe()
-
-Summary:
-- `io_uring_get_sqe()` returns a pointer to an empty submission queue entry (SQE) in the submission ring. Treat each SQE like a blank form you fill to describe a kernel I/O operation (e.g., send a packet).
-- The call itself does not execute the operation; it only gives you a slot to populate. After filling multiple SQEs you submit them together for batch execution.
-
-Analogy — "Empty forms rack":
-
-```
-┌────────────┬────────────┬────────────┬────────────┐
-│ Form Slot 0│ Form Slot 1│ Form Slot 2│ Form Slot 3│
-│ [  EMPTY  ]│ [  EMPTY  ]│ [  EMPTY  ]│ [  EMPTY  ]│
-└────────────┴────────────┴────────────┴────────────┘
-            ↑
-io_uring_get_sqe() hands you this pointer — "Fill Form Slot 1"
-```
-
-After filling some SQEs:
-
-```
-┌─────────────────────────────────┬─────────────────────────────────┐
-│ Slot 0:                         │ Slot 1:                         │
-│ Operation: SEND                 │ Operation: SEND                 │
-│ To: 192.168.1.1:80              │ To: 192.168.1.1:443             │
-│ Packet: TCP SYN                 │ Packet: TCP SYN                 │
-│ Buffer: 0x7f8a1b2c3d            │ Buffer: 0x7f8a1b2c4e            │
-└─────────────────────────────────┴─────────────────────────────────┘
-            ↑                                    ↑
-            scanner filled this!                  scanner filled this!
-```
-
-Why it matters (contrast with traditional I/O):
-- Traditional synchronous approach:
-  1. "Kernel, send to port 80" → wait for completion → next request
-  2. "Kernel, send to port 443" → wait → next
-  ...and so on for each packet.
-- `io_uring` approach:
-  1. Obtain and fill many SQEs (e.g., slots 0–63)
-  2. Submit the whole batch once — kernel processes multiple operations with fewer syscalls/context switches
-- Result: much higher throughput and lower syscall overhead for many small operations (e.g., network scanners).
+Shiv is a C++ raw-socket network scanner built around a custom `io_uring` send/receive
+engine, a full Ethernet/IP/TCP/IPv6 header-manipulation stack, an async HTTP/TLS
+service-fingerprinting subsystem, and a Linux-namespace traffic-isolation mode. This
+document is a precise, implementation-grounded reference for every feature area in the
+codebase, organized to match the project's feature map 1:1. Flag names, defaults, and
+value ranges below are taken directly from `main.cpp`'s option table and `handler.cpp`'s
+`print_full_help()`, not paraphrased from memory.
 
 ---
 
-# io_uring_prep_sendmsg()
+## Table of Contents
 
-What it does:
-- `io_uring_prep_sendmsg()` populates an SQE with sendmsg-like parameters. When called repeatedly it enables micro-batching: prepare multiple sends, then submit them together.
-
-Batching terms:
-- Macro-batch: the overall logical set of work (example: scan 70 ports).
-- Micro-batch: how many SQEs you prepare per `io_uring_submit()` (example: 16).
-
-Example — scanning 70 ports with micro-batch size 16:
-
-```
-┌────────────────────────────────────────────────────┐
-│           PORT SCAN BATCH (MACRO) = 70 ports       │
-├────────────────────────────────────────────────────┤
-│    IO_URING BATCH 1 (MICRO): 16 packets            │
-│    prep_sendmsg() × 16 → submit() → ports 1–16     │
-│                                                    │
-│    IO_URING BATCH 2 (MICRO): 16 packets            │
-│    prep_sendmsg() × 16 → submit() → ports 17–32    │
-│                                                    │
-│    IO_URING BATCH 3 (MICRO): 16 packets            │
-│    prep_sendmsg() × 16 → submit() → ports 33–48    │
-│                                                    │
-│    IO_URING BATCH 4 (MICRO): 16 packets            │
-│    prep_sendmsg() × 16 → submit() → ports 49–64    │
-│                                                    │
-│    IO_URING BATCH 5 (MICRO): 6 packets             │
-│    prep_sendmsg() × 6  → submit() → ports 65–70    │
-└────────────────────────────────────────────────────┘
-```
-
-Calculation and notes:
-- 70 ports ÷ 16 per micro-batch = 4.375 → round up to 5 `io_uring_submit()` calls.
-- Each submit delivers up to 16 send operations; the final submit contains the remainder.
-- Tuning:
-  - Increase micro-batch size to lower syscall overhead and increase throughput (at the cost of more in-flight ops and possibly higher per-operation latency).
-  - Use macro-batches to bound memory and rate; split very large scans into multiple macro-batches if needed.
-- `io_uring` is especially useful for workloads that issue many small network operations (scanners, proxies, high-performance servers) because it minimizes per-operation overhead.
-
-This document explains key io_uring helpers used for high-performance packet I/O in the project. It covers:
-- `io_uring_prep_sendto()` for sending ARP packets
-- `io_uring_prep_recvmsg()` for receiving packets (ARP/TCP)
-- `io_uring_sqe_set_data()` for associating user data with SQEs
+1. [Port state determination](#1-port-state-determination-open--closed--filtered--unfiltered--confused)
+   - [1.1 Open](#1-port-state-determination-open--closed--filtered--unfiltered--confused)
+   - [1.2 Closed](#1-port-state-determination-open--closed--filtered--unfiltered--confused)
+   - [1.3 Filtered](#1-port-state-determination-open--closed--filtered--unfiltered--confused)
+   - [1.4 Unfiltered](#1-port-state-determination-open--closed--filtered--unfiltered--confused)
+   - [1.5 Confused](#1-port-state-determination-open--closed--filtered--unfiltered--confused)
+2. [Target specification & parsing](#2-target-specification--parsing)
+   - [2.1 Single host / domain](#2-target-specification--parsing)
+   - [2.2 Comma-separated target list](#2-target-specification--parsing)
+   - [2.3 CIDR expansion](#2-target-specification--parsing)
+   - [2.4 Target-list file with domain resolution](#2-target-specification--parsing)
+3. [DNS resolution](#3-dns-resolution)
+   - [3.1 System resolver](#3-dns-resolution)
+   - [3.2 Custom resolvers](#3-dns-resolution)
+   - [3.3 DNS-over-TLS](#3-dns-resolution)
+4. [Reverse DNS (PTR) lookup with cache](#4-reverse-dns-ptr-lookup-with-cache)
+5. [Public database enrichment](#5-public-database-enrichment)
+   - [5.1 Shodan InternetDB](#5-public-database-enrichment)
+   - [5.2 SecurityTrails subdomain enumeration](#5-public-database-enrichment)
+6. [Service / version detection](#6-service--version-detection)
+   - [6.1 TCP probing](#6-service--version-detection)
+   - [6.2 UDP probing](#6-service--version-detection)
+   - [6.3 Banner-grab-only mode](#6-service--version-detection)
+   - [6.4 Forced HTTP/HTTPS probing](#6-service--version-detection)
+   - [6.5 TLS verification, custom CA, mutual TLS, SNI override](#6-service--version-detection)
+   - [6.6 HTTP Host-header override](#6-service--version-detection)
+   - [6.7 TLS certificate extraction](#6-service--version-detection)
+   - [6.8 HTTP response parsing (status, title, redirects, body decompression)](#6-service--version-detection)
+   - [6.9 Base nmap-style probe/response signature matching](#6-service--version-detection)
+   - [6.10 Dynamic platform signature matching (second-stage classification)](#6-service--version-detection)
+7. [IPv6 dual-stack packet support](#7-ipv6-dual-stack-packet-support)
+8. [IPv6 extension-header manipulation](#8-ipv6-extension-header-manipulation)
+   - [8.1 Hop-by-Hop Options](#8-ipv6-extension-header-manipulation)
+   - [8.2 Destination Options](#8-ipv6-extension-header-manipulation)
+   - [8.3 Routing header](#8-ipv6-extension-header-manipulation)
+   - [8.4 Authentication Header](#8-ipv6-extension-header-manipulation)
+   - [8.5 ESP header](#8-ipv6-extension-header-manipulation)
+   - [8.6 Flow Label manipulation](#8-ipv6-extension-header-manipulation)
+   - [8.7 Extension-header chain ordering/duplication](#8-ipv6-extension-header-manipulation)
+   - [8.8 Early chain termination](#8-ipv6-extension-header-manipulation)
+9. [TCP scan-type / flag-combination engine](#9-tcp-scan-type--flag-combination-engine)
+   - [9.1 Standard scan types: SYN, FIN, ACK, NULL, XMAS, WINDOW, MAIMON](#9-tcp-scan-type--flag-combination-engine)
+   - [9.2 Additional flag-based scan types: CWR, ECE, URG, PSH](#9-tcp-scan-type--flag-combination-engine)
+   - [9.3 Custom named scan combinations](#9-tcp-scan-type--flag-combination-engine)
+10. [TCP option manipulation](#10-tcp-option-manipulation)
+   - [10.1 Maximum Segment Size](#10-tcp-option-manipulation)
+   - [10.2 Window Scale](#10-tcp-option-manipulation)
+   - [10.3 SACK permitted](#10-tcp-option-manipulation)
+   - [10.4 Timestamp option](#10-tcp-option-manipulation)
+   - [10.5 NOP padding](#10-tcp-option-manipulation)
+   - [10.6 TCP Fast Open cookie injection](#10-tcp-option-manipulation)
+   - [10.7 TCP Authentication Option](#10-tcp-option-manipulation)
+   - [10.8 Multipath TCP capability](#10-tcp-option-manipulation)
+11. [IP header field control](#11-ip-header-field-control)
+    - [11.1 TTL control](#11-ip-header-field-control)
+    - [11.2 DSCP/TOS field control](#11-ip-header-field-control)
+    - [11.3 IP-ID generation strategy selection](#11-ip-header-field-control)
+    - [11.4 IP Router Alert option](#11-ip-header-field-control)
+    - [11.5 IP Security Option (IPSO)](#11-ip-header-field-control)
+    - [11.6 IP fragment-flag control](#11-ip-header-field-control)
+12. [Custom payload & packet-size control](#12-custom-payload--packet-size-control)
+    - [12.1 Custom payload injection](#12-custom-payload--packet-size-control)
+    - [12.2 Random payload generation](#12-custom-payload--packet-size-control)
+    - [12.3 On-wire packet-length pinning](#12-custom-payload--packet-size-control)
+13. [Checksum manipulation](#13-checksum-manipulation)
+    - [13.1 Full invalid checksum](#13-checksum-manipulation)
+    - [13.2 Partial/varied corruption strategies](#13-checksum-manipulation)
+14. [IP fragmentation & reassembly-evasion](#14-ip-fragmentation--reassembly-evasion)
+    - [14.1 IP fragmentation](#14-ip-fragmentation--reassembly-evasion)
+    - [14.2 Out-of-order fragments](#14-ip-fragmentation--reassembly-evasion)
+    - [14.3 Zero-offset-last fragment](#14-ip-fragmentation--reassembly-evasion)
+    - [14.4 Overlapping fragments](#14-ip-fragmentation--reassembly-evasion)
+    - [14.5 MTU constraint](#14-ip-fragmentation--reassembly-evasion)
+15. [Custom Ethernet/VLAN framing](#15-custom-ethernetvlan-framing)
+    - [15.1 Source MAC spoofing](#15-custom-ethernetvlan-framing)
+    - [15.2 Destination MAC override](#15-custom-ethernetvlan-framing)
+    - [15.3 Custom EtherType](#15-custom-ethernetvlan-framing)
+    - [15.4 Single 802.1Q VLAN tagging](#15-custom-ethernetvlan-framing)
+    - [15.5 Double-tagged QinQ](#15-custom-ethernetvlan-framing)
+    - [15.6 Multicast destination framing](#15-custom-ethernetvlan-framing)
+    - [15.7 Ethernet frame padding](#15-custom-ethernetvlan-framing)
+16. [Per-attempt source-port control](#16-per-attempt-source-port-control)
+    - [16.1 Fixed source port per retry attempt](#16-per-attempt-source-port-control)
+    - [16.2 Source-port range per retry attempt](#16-per-attempt-source-port-control)
+17. [Host discovery](#17-host-discovery)
+    - [17.1 ARP-based discovery](#17-host-discovery)
+    - [17.2 NDP-based discovery](#17-host-discovery)
+    - [17.3 ICMP/ICMPv6 echo discovery](#17-host-discovery)
+    - [17.4 Skip-discovery mode](#17-host-discovery)
+18. [Port-state classification & response processing](#18-port-state-classification--response-processing)
+    - [18.1 Open/closed/filtered/unfiltered/confused classification](#18-port-state-classification--response-processing)
+    - [18.2 ICMP admin-prohibited reason detection](#18-port-state-classification--response-processing)
+19. [Network-namespace isolation](#19-network-namespace-isolation)
+    - [19.1 Namespace + macvlan device creation](#19-network-namespace-isolation)
+    - [19.2 Automated outbound-RST blocking](#19-network-namespace-isolation)
+    - [19.3 Persisted split-namespace configuration loading](#19-network-namespace-isolation)
+20. [State-machine scan (full 4-way handshake)](#20-state-machine-scan-full-4-way-handshake)
+21. [Traceroute](#21-traceroute)
+    - [21.1 TTL-ramp hop probing](#21-traceroute)
+    - [21.2 Per-hop RTT over multiple probes](#21-traceroute)
+    - [21.3 Reverse-DNS per hop](#21-traceroute)
+    - [21.4 MPLS label-stack decoding](#21-traceroute)
+    - [21.5 GeoIP/ASN/ISP enrichment](#21-traceroute)
+    - [21.6 Destination/unreachable detection](#21-traceroute)
+22. [Anomaly / OS-fingerprint analysis](#22-anomaly--os-fingerprint-analysis)
+    - [22.1 TTL-based initial-TTL & hop-distance inference](#22-anomaly--os-fingerprint-analysis)
+    - [22.2 Window-Size-Negotiation inconsistency detection](#22-anomaly--os-fingerprint-analysis)
+23. [Debug/diagnostics subsystem](#23-debugdiagnostics-subsystem)
+    - [23.1 Packet-level detail (send/recv)](#23-debugdiagnostics-subsystem)
+    - [23.2 RTT calculation tracing](#23-debugdiagnostics-subsystem)
+    - [23.3 WSN/TTL anomaly tracing](#23-debugdiagnostics-subsystem)
+    - [23.4 Receive-side demux decision tracing](#23-debugdiagnostics-subsystem)
+    - [23.5 State-transition tracing](#23-debugdiagnostics-subsystem)
+24. [io_uring ring management](#24-io_uring-ring-management)
+    - [24.1 Global registered/fixed-fd send & recv rings](#24-io_uring-ring-management)
+    - [24.2 Configurable ring depth](#24-io_uring-ring-management)
+    - [24.3 SQPOLL kernel-thread submission with poller-thread sharing](#24-io_uring-ring-management)
+    - [24.4 Automatic SQPOLL threshold activation](#24-io_uring-ring-management)
+    - [24.5 Fallback send path if io_uring is unavailable](#24-io_uring-ring-management)
+25. [BPF packet filtering](#25-bpf-packet-filtering)
+26. [RTT measurement & adaptive retry/timeout](#26-rtt-measurement--adaptive-retrytimeout)
+    - [26.1 Per-port raw RTT sampling (software timestamping)](#26-rtt-measurement--adaptive-retrytimeout)
+    - [26.2 Per-target smoothed RTO estimation](#26-rtt-measurement--adaptive-retrytimeout)
+    - [26.3 Congestion-aware retry-delay tuning](#26-rtt-measurement--adaptive-retrytimeout)
+    - [26.4 RTT seeding](#26-rtt-measurement--adaptive-retrytimeout)
+27. [Rate limiting (pacing)](#27-rate-limiting-pacing)
+    - [27.1 Fixed packet rate](#27-rate-limiting-pacing)
+    - [27.2 Randomized rate range](#27-rate-limiting-pacing)
+    - [27.3 Adaptive/dynamic rate bounds](#27-rate-limiting-pacing)
+    - [27.4 Per-packet jitter](#27-rate-limiting-pacing)
+    - [27.5 Inter-batch delay](#27-rate-limiting-pacing)
+28. [Bandwidth throttling](#28-bandwidth-throttling)
+    - [28.1 Fixed byte-rate cap](#28-bandwidth-throttling)
+    - [28.2 Randomized bandwidth range](#28-bandwidth-throttling)
+29. [Buffer pool & concurrency](#29-buffer-pool--concurrency)
+    - [29.1 Thread-local packet buffer pool](#29-buffer-pool--concurrency)
+    - [29.2 Lock-free concurrent queue](#29-buffer-pool--concurrency)
+    - [29.3 Bulk-dequeue batching](#29-buffer-pool--concurrency)
+    - [29.4 Pool over-allocation tuning](#29-buffer-pool--concurrency)
+30. [Multi-threaded scan orchestration](#30-multi-threaded-scan-orchestration)
+    - [30.1 Per-host worker-thread pool](#30-multi-threaded-scan-orchestration)
+    - [30.2 Port batching](#30-multi-threaded-scan-orchestration)
+31. [Scan duration & CPU-time accounting](#31-scan-duration--cpu-time-accounting)
+    - [31.1 Wall-clock scan duration](#31-scan-duration--cpu-time-accounting)
+    - [31.2 Process CPU time](#31-scan-duration--cpu-time-accounting)
+32. [RAII-based resource management / scoped cleanup](#32-raii-based-resource-management--scoped-cleanup)
+    - [32.1 Socket/ring/thread resource guards](#32-raii-based-resource-management--scoped-cleanup)
+    - [32.2 RST-block scope guard](#32-raii-based-resource-management--scoped-cleanup)
+33. [Signal handling & emergency cleanup](#33-signal-handling--emergency-cleanup)
+    - [33.1 Graceful interrupt handling](#33-signal-handling--emergency-cleanup)
+    - [33.2 Fatal-signal emergency cleanup](#33-signal-handling--emergency-cleanup)
+    - [33.3 Namespace/RST-rule teardown on crash](#33-signal-handling--emergency-cleanup)
+34. [Route/interface introspection (Netlink)](#34-routeinterface-introspection-netlink)
+    - [34.1 Default route lookup](#34-routeinterface-introspection-netlink)
+    - [34.2 Interface autodetection](#34-routeinterface-introspection-netlink)
+    - [34.3 Target-locality assessment](#34-routeinterface-introspection-netlink)
+35. [Static ARP entry management](#35-static-arp-entry-management)
+    - [35.1 Add static entry](#35-static-arp-entry-management)
+    - [35.2 Delete static entry](#35-static-arp-entry-management)
+36. [Local network diagnostics](#36-local-network-diagnostics)
+    - [36.1 Interface health assessment](#36-local-network-diagnostics)
+    - [36.2 Local firewall detection](#36-local-network-diagnostics)
+    - [36.3 NAT detection](#36-local-network-diagnostics)
+    - [36.4 ICMP rate-limit inspection](#36-local-network-diagnostics)
+    - [36.5 Conntrack table lookups](#36-local-network-diagnostics)
+37. [Cloud/CDN/Tor IP-range provider lookup](#37-cloudcdntor-ip-range-provider-lookup)
+    - [37.1 Target-IP-to-provider matching](#37-cloudcdntor-ip-range-provider-lookup)
+    - [37.2 Provider label annotation on the scan report](#37-cloudcdntor-ip-range-provider-lookup)
+38. [Output & result saving](#38-output--result-saving)
+    - [38.1 Console output rendering](#38-output--result-saving)
+    - [38.2 File output saving](#38-output--result-saving)
+    - [38.3 Grepable target list output](#38-output--result-saving)
+39. [Port/service list parsing](#39-portservice-list-parsing)
+    - [39.1 Port list/range parsing](#39-portservice-list-parsing)
+    - [39.2 Port file parsing](#39-portservice-list-parsing)
+    - [39.3 Service name/port/protocol mapping](#39-portservice-list-parsing)
+40. [MAC vendor lookup](#40-mac-vendor-lookup)
 
 ---
 
-# io_uring_prep_sendto()
+## 1. Port state determination: open / closed / filtered / unfiltered / confused
 
-Purpose
-- Prepare an SQE for a `sendto` operation.
-- Used for simple, fixed-format packet sends (example: ARP requests).
-- Matches ARP use-case: raw AF_PACKET socket, broadcast MAC destination, fixed headers.
+Every probed port carries a `PortState` struct (`scan.hpp`) through its attempt lifecycle,
+and `process_response()` (`scan.cpp`) resolves each incoming packet into one of the five
+outcomes below, written once into `state.reported_state` (`PortState::PortReportedState
+{ None, Open, Closed, Filtered }`) and gated by `state.final_state_determined` so a port is
+never re-classified after its first definitive answer.
 
-When used (high level)
-- Called from `send_arp_request()` to send ARP requests over a raw socket.
-- Sends a packet using:
-  `sendto(socket, buffer, size, flags, destination, dest_len)`
-  - Raw socket: AF_PACKET
-  - Payload: ARP packet (Ethernet + ARP header)
-  - Destination: broadcast MAC `FF:FF:FF:FF:FF:FF`
+- **Open** — for `SYN` (and its `RAM`/`JATAYU`/`GARUD`/`GANESH` aliases), a combined
+  `SYN|ACK` reply with no prior established connection sets `PortReportedState::Open`
+  and queues the ACK (plus, on a non-fast scan, a follow-up FIN/ACK) to close out the
+  handshake. For `WINDOW` scans, a returned RST with a nonzero TCP window size
+  (`window_size > 0`) is read as *open* rather than closed.
 
-ASCII diagram (send flow)
-```
-┌─────────────────────────────────────────────────────┐
-│ STEP 1: Setup                                       │
-│   • Create AF_PACKET raw socket                     │
-│   • Get source MAC/IP                               │
-│   • Build ARP packet template                       │
-└──────────────────────────┬──────────────────────────┘
-                           │
-┌──────────────────────────▼──────────────────────────┐
-│ STEP 2: Send ARP Requests (sendto)                  │
-│   For each target IP (in batches of 64):            │
-│     1. Copy template                                │
-│     2. Set target IP in ARP header                  │
-│     3. io_uring_prep_sendto():                      │
-│        "Send this packet to broadcast MAC"          │
-│     4. Submit batch                                 │
-└──────────────────────────┬──────────────────────────┘
-                           │
-┌──────────────────────────▼──────────────────────────┐
-│ NETWORK: ARP Request Flows                          │
-│   Ethernet: FF:FF:FF:FF:FF:FF → Your MAC            │
-│   Payload: "Who has 192.168.1.1?"                   │
-└──────────────────────────┬──────────────────────────┘
-                           │
-┌──────────────────────────▼──────────────────────────┐
-│ STEP 3: Receive ARP Replies (recvmsg)               │
-│   • Setup receive on same socket                    │
-│   • Wait for replies (timeout: 1500ms)              │
-│   • Parse ARP reply: "192.168.1.1 is at MAC:XX:XX"  │
-└─────────────────────────────────────────────────────┘
-```
+- **Closed** — for `SYN`-family scans, a bare RST reply sets
+  `PortReportedState::Closed`. For `FIN`, `NULL_SCAN`, `XMAS`, and `MAIMON`, a RST reply
+  likewise means *closed*: the inverse convention from SYN-family scans, where RST is
+  the *positive* signal rather than the negative one. For `WINDOW` scans, a RST with a
+  zero window size is read as *closed*.
 
-Batching example
-- `constexpr size_t BATCH_SIZE = 64;` — ARP batch size used in sender.
-- Cost estimate for 64 ARP requests:
-  - 64 × `io_uring_prep_sendto()` — (memory writes, ~10 cycles each) ≈ 640 cycles
-  - 1 × `io_uring_submit()` syscall — ~1000 cycles
-  - Total ≈ 1640 cycles (much faster than issuing a syscall per packet)
+- **Filtered** — assigned when a port's full retry budget is exhausted with no response
+  at all (`state.reported_state == PortReportedState::None` at retry-exhaustion time),
+  pushed into `result.filtered_ports`. Also assigned directly, bypassing the retry wait,
+  when an incoming ICMP unreachable carries an admin-prohibited code recognized by
+  `IcmpFilterReason` (`NetAdminProhibited`, `HostAdminProhibited`,
+  `CommAdminProhibited`): `result.icmp_filter_reasons` records which specific reason
+  applied to that port.
 
-Why ARP uses `prep_sendto()`:
-- ARP packets are simple and fixed-structure (Ethernet + ARP headers).
-- Always sent to broadcast MAC; no complex addressing logic.
-- `sendto()` API maps directly to "send raw buffer to destination".
-- Combined with io_uring batching, this yields large performance wins.
+- **Unfiltered** — the `ACK` scan's only positive signal: any RST reply (regardless of
+  window size) sets `PortReportedState::Open` internally but is printed with the literal
+  state label `"unfiltered"`, since a bare ACK probe's RST only proves the port is
+  reachable through any intervening filter: it cannot distinguish open from closed the
+  way a SYN reply can.
 
----
+- **Confused** — a display-only relabeling of a *filtered* (no-response) outcome, used
+  specifically when the summary line would otherwise say "filtered" for a scan type
+  whose own probe is expected to draw a RST
+  (`PacketTask::expects_rst_response(scan_type)` true). For those scan types, silence is
+  the more ambiguous outcome, so the rolled-up "N tcp ports ... (no response)" summary
+  substitutes `state_desc = "confused"` in place of `"filtered"` rather than implying
+  the same clean no-response read a SYN scan would give.
 
-# io_uring_prep_recvmsg()
-
-Purpose
-- Prepare an SQE for a `recvmsg` operation to receive data into a buffer.
-- Used by `receive_arp_reply()` and `receive_response()` (TCP/UDP/packet replies).
-
-Typical SQE for receiving:
-```
-sqe = {
-    opcode: IORING_OP_RECVMSG,  // Operation: RECEIVE
-    fd: recv_sock,              // Socket to listen on
-    addr: buffer_addr,          // Pointer to where data will be stored
-    len: buffer_size,           // Max bytes to receive
-    msg_flags: 0,               // Receive flags
+```cpp
+// scan.cpp: retry-exhaustion path (abridged)
+if (state.reported_state == PortState::PortReportedState::None) {
+    result.filtered_ports.push_back(port);
+    state.reported_state = PortState::PortReportedState::Filtered;
 }
+state.final_state_determined = true;
 ```
 
-Examples
-- For TCP response:
-  ```
-  sqe = io_uring_get_sqe(&ring);
-  io_uring_prep_recvmsg(sqe, recv_sock, &msg, 0);
-  ```
-- For ARP reply:
-  ```
-  sqe = io_uring_get_sqe(ring);
-  io_uring_prep_recvmsg(sqe, sock, &msg, 0);
-  ```
-
-Concurrency model (senders vs single receiver)
-```
-┌─────────────────────────────────────────────────┐
-│            SEND THREADS (Multiple)              │
-│  Thread 1: Send to ports 1-100                  │
-│  Thread 2: Send to ports 101-200                │
-│  Thread 3: Send to ports 201-300                │
-│  ALL sending SYN packets...                     │
-└──────────────────────┬──────────────────────────┘
-                       │
-┌──────────────────────▼──────────────────────────┐
-│          SINGLE RECEIVE THREAD                  │
-│  One io_uring_prep_recvmsg() listening          │
-│  Catches ALL replies from ALL ports             │
-│  Processes and routes to correct result         │
-└─────────────────────────────────────────────────┘
-```
-
-Syscall comparison
-- Without io_uring batching:
-  - 200 packets × [select() + recv()] = 200 × 2 syscalls = 400 syscalls
-- With io_uring batching:
-  - 200 packets × `io_uring_submit()` = ~200 syscalls + CQE peeks (no extra syscalls) = ~200 syscalls total
+See §9 for how each `ScanType`'s `expects_rst`/`analyzes_window` flags drive this dispatch,
+and §18 for the fuller port-state-classification subsystem, including `IcmpFilterReason`'s
+non-fatal warning codes and the receive-side demux validation checks.
 
 ---
 
-# io_uring_sqe_set_data()
+## 2. Target specification & parsing
 
-Purpose
-- Attach a 64-bit user-data value to an SQE so that when the completion event (CQE) arrives, the caller can identify which request the CQE corresponds to.
-- Critical for correlating buffers/requests in high-concurrency, zero-copy I/O.
+Targets are supplied as the positional argument(s) and are normalized through
+`process_ip_string()` (`handler.cpp`) into a flat `std::vector<std::string>` of IPs before
+any socket is opened.
 
-Example: sending and associating the buffer
+- **Single host / domain** — a bare IP or hostname. Hostnames are resolved via `resolve_domain_to_ip()`.
+
+- **Comma-separated target list** — `shiv 10.0.0.1,10.0.0.2,example.com -p 80`. The help
+  text documents this explicitly: *"`<IP>` can be a single IP, comma-separated IPs, CIDR
+  notation ..., or any combination."*
+
+- **CIDR expansion** — `10.0.0.0/24` is expanded to every host address in the block by
+  `process_ip_string()` before scanning begins (each expands into the target vector, not
+  scanned lazily).
+
+- **Target-list file with domain resolution** — `-iL <ips.txt>` (`config.ip_file`) reads
+  one target per line via `read_ips_from_file()`; each line is passed back through the
+  same normalization/resolution path used for CLI targets, so hostnames inside the file
+  are resolved the same as a hostname given directly on the command line.
+
 ```
-io_uring_prep_sendmsg(sqe, sock, &msgs[i], 0);  // send packet
-io_uring_sqe_set_data(sqe, packets[i]);        // associate packet buffer
-// On completion:
-buffer = io_uring_cqe_get_data(cqe);           // get the buffer back
-reuse_buffer(buffer);
-```
-
-Example: receive and indicate where to put data
-```
-io_uring_prep_recvmsg(sqe, recv_sock, &msg, 0);  // listen
-io_uring_sqe_set_data(sqe, buffer);              // "put data HERE"
-// On receive completion:
-buffer = io_uring_cqe_get_data(cqe);             // know which buffer has data
-```
-
-What can be stored in `user_data`?
-- A pointer to buffer: `(void*)buffer_ptr`
-- An integer (encoded as a pointer): `(void*)port_number`
-- A magic constant: `(void*)0xDEADBEEF`
-- Pointer to a struct: `(void*)&some_struct`
-
-Kernel behavior
-- The kernel copies the 64-bit user_data verbatim into the CQE; it does not interpret its contents.
-- It acts as a private "cookie" that the application can use to track state.
-
-Why it's needed
-- Buffer management: know which buffer to free/reuse.
-- Result correlation: match replies to sent requests or to their metadata.
-- Memory safety: avoid leaks by tracking outstanding allocations.
-- Performance: enable zero-copy buffer recycling instead of allocating per I/O.
-
-Zero-copy buffer lifecycle (illustrative)
-```
-for each send:
-    buffer = allocate_packet();
-    io_uring_prep_sendmsg(sqe, sock, ...);
-    io_uring_sqe_set_data(sqe, buffer);
-    io_uring_submit(ring);
-
-on completion:
-    buffer = io_uring_cqe_get_data(cqe);
-    reuse_buffer(buffer);   // no allocation/deallocation per packet
-```
-
-Resource cleanup (emergency)
-```
-char* pending_buffer = io_uring_cqe_get_data(cqe);
-delete[] pending_buffer;  // cleanup even on crash/abort
-```
-
-Memory leak example (what happens without set_data)
-```
-Send 1000 packets:
-for (int i = 0; i < 1000; i++) {
-    buffer = allocate_packet();
-    io_uring_prep_sendmsg(sqe, sock, ...);
-    // NO io_uring_sqe_set_data -> no way to match completions to buffers
-    io_uring_submit(ring);
-}
-// When completions arrive, there's no reliable way to know which buffer belongs to which CQE.
-// Result: 1000 buffers may be leaked.
-```
-# io_uring submit()
-
-What `io_uring_submit()` does
-
-- Submits one or more prepared SQEs (submission queue entries) to the kernel for processing.
-- Typically called after preparing several SQEs in userspace so the kernel can process them in a batch.
-- Returns immediately (userland is asynchronous); completions are reported later on the CQ (completion queue).
-
-High-level flow:
-1. User fills SQEs in the SQ ring (userspace writes).
-2. Call `io_uring_submit(ring)` (single syscall).
-3. Kernel reads all filled SQEs, starts processing them, and clears SQ slots.
-4. Kernel processes requests in background and writes results to the CQ when done.
-
----
-
- Batching examples (scanner use-cases)
-
-TCP scanning (example: batch of 16):
-```c
-// Fill 16 send forms
-for (int i = 0; i < 16; i++) {
-    io_uring_prep_sendmsg(...);  // memory write to SQE
-}
-io_uring_submit(send_ring);  // ONE syscall for 16 packets
-```
-
- ARP scanning (example: batch of 64):
-```c
-// Fill 64 ARP send forms
-for (int i = 0; i < 64; i++) {
-    io_uring_prep_sendto(...);  // memory write to SQE
-}
-io_uring_submit(arp_ring);  // ONE syscall for 64 ARP requests
-```
-
-Practical scanner loop for 1000 ports (illustrative):
-```c
-for (int start = 0; start < 1000; start += 70) {
-    for (int micro_batch = 0; micro_batch < 70; micro_batch += 16) {
-        // Fill and submit 16 send SQEs
-        for (int i = 0; i < 16; i++)
-            io_uring_prep_sendmsg(...);
-        io_uring_submit(send_ring);  // syscall
-
-        // Also submit receives
-        for (int i = 0; i < 16; i++)
-            io_uring_prep_recvmsg(...);
-        io_uring_submit(recv_ring);  // another syscall
-    }
-}
-```
-
-Performance comparison:
-- Traditional: 1000 `sendto()` calls → 1000 syscalls + 1000 context switches.
-- `io_uring` batching: 1000 packets / 16 per submit ≈ 63 submits → 63 syscalls + 63 context switches.
-
----
-
- Before / After submit (visual)
-
-Before `submit()` (userspace only):
-```
-SQ Ring:
-[ Form1 ][ Form2 ] ... [ Form16 ]   // Kernel not aware yet
-```
-
-After `submit()` (kernel reads and clears SQEs):
-```
-SQ Ring:
-[ EMPTY ][ EMPTY ] ... [ EMPTY ]    // Kernel has consumed them
-Kernel: Now processing 16 requests
-```
-
-Pattern: Fill → Submit → Fill → Submit → Check completions...
-
----
-
- Error handling & robustness
-
-Always check the return value of `io_uring_submit()` immediately.
-
-Example:
-```c
-int submitted = io_uring_submit(ring);
-if (submitted < 0) {
-    fprintf(stderr, "io_uring_submit failed: %s\n", strerror(errno));
-    // handle error (cleanup / break / retry)
-}
-```
-
-Key handling strategies:
-
-- Prevent issues (proactive)
-  - Use safe batch sizes (e.g. `IO_URING_BATCH = 16` for TCP, `BATCH_SIZE = 64` for ARP).
-  - Initialize queue depth according to needs:
-    ```c
-    queue_depth = std::min<size_t>(128,
-                     std::max<size_t>(32, ports.size() / 4));
-    ```
-  - Check termination flag before submitting.
-
-- Detect issues (reactive)
-  - Inspect `submit()` return value immediately.
-  - Monitor timeouts (2–5 seconds, depending on ARP or TCP).
-  - Track number submitted versus number completed.
-
-- Recover from issues (robust)
-  - On failures, release any pre-allocated buffers to avoid leaks.
-  - Process completions to free SQ space if SQ is full.
-  - Clean up partial operations and try to continue scanning if possible.
-  - Emergency cleanup on crash (drain CQEs, exit queue).
-
-- Report issues (informative)
-  - Log clear error messages using `strerror(errno)`.
-  - Log timeout warnings when waiting excessively for completions.
-
----
-
- Handling "SQ full" and partial submits
-
-If the SQ becomes full, you must process completions to free space before submitting more.
-
-Pattern:
-```c
-int submitted = io_uring_submit(ring);
-if (submitted < 0) { /* handle error */ }
-
-int batch_completed = 0;
-struct io_uring_cqe *cqe;
-while (batch_completed < submitted && !terminate_flag) {
-    if (io_uring_peek_cqe(ring, &cqe) == 0) {
-        // process completion
-        io_uring_cqe_seen(ring, cqe);
-        batch_completed++;
-    }
-    // optionally sleep / yield to avoid busy loop
-}
-```
-
-If only a subset of `submitted` completes within a timeout, handle the partial results:
-- Log how many completed vs submitted.
-- Release buffers for the incomplete ones.
-- Decide whether to retry or continue.
-
----
-
- Timeout handling
-
-ARP timeout example (2s):
-```c
-auto start = std::chrono::steady_clock::now();
-int processed = 0;
-const int MAX_WAIT_MS = 2000;
-
-while (processed < submitted && !terminate_flag) {
-    auto now = std::chrono::steady_clock::now();
-    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - start);
-    if (elapsed.count() > MAX_WAIT_MS) {
-        fprintf(stderr, "send_arp_request: Timeout waiting for send completions\n");
-        break;
-    }
-    // check for completions...
-}
-```
-
-TCP timeout example (5s):
-```c
-auto batch_start_time = std::chrono::steady_clock::now();
-int batch_completed = 0;
-
-while (batch_completed < submitted && !terminate_flag) {
-    auto now = std::chrono::steady_clock::now();
-    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - batch_start_time).count();
-    if (elapsed_ms > 5000) {
-        fprintf(stderr, "Timeout waiting for send completions\n");
-        // Clean up unfinished packets & release buffers
-        for (int i = batch_completed; i < submitted; ++i)
-            pool.release(packets[i]);
-        break;
-    }
-    // check for completions...
-}
+shiv 192.168.1.1 -p 80
+shiv 192.168.1.1,192.168.1.5,example.com -p 1-100
+shiv 10.0.0.0/24 -p 1-1000
+shiv -iL targets.txt -p 22,80,443
 ```
 
 ---
 
- Resource cleanup on submit failure
+## 3. DNS resolution
 
-Example pattern when building or submitting fails:
-```c
-if (!build_success) {
-    pool.release(packet);
-    packets[i] = NULL;
-    for (size_t j = 0; j < i; ++j)
-        if (packets[j]) { pool.release(packets[j]); packets[j]=NULL; }
-    return -1;
-}
+- **System resolver** — the default path. `resolve_domain_to_ip()` falls through to the
+  OS resolver when no custom servers are configured (`custom_dns_configured()` returns
+  false).
 
-if (submitted < 0) {
-    fprintf(stderr, "io_uring_submit failed...\n");
-    for (size_t j = start; j < end; ++j) {
-        if (packets[j]) { pool.release(packets[j]); packets[j] = NULL; }
-    }
-    break;
-}
+- **Custom resolvers** — `--dns-servers <server,server,...>`: 1–10 comma-separated
+  IPv4/IPv6 resolver addresses, validated with `get_ip_version()` at parse time and
+  stored in the global `g_dns_servers` vector. When set, both forward resolution and PTR
+  lookups route through `resolve_domain_to_ip`/`resolve_ptr_via_custom_dns` instead of
+  the system resolver.
+
+- **DNS-over-TLS** — `--dns-servers-tls <server,server,...>` (same 1–10 count/validation
+  rules, stored in `g_dns_tls_servers`). Queries are sent to port **853** with
+  certificate verification (`resolve_ptr_via_custom_dns_tls`, `sa->sin_port =
+  htons(853)` in the TLS-DNS connection setup). `resolve_ptr_via_configured_dns()`
+  prefers `g_dns_tls_servers` over `g_dns_servers` when both are set.
+
+---
+
+## 4. Reverse DNS (PTR) lookup with cache
+
+Reverse lookups run through `resolve_ip_to_domain()` and `resolve_ptr_via_configured_dns()`
+(`control.cpp`), with an in-memory PTR cache checked first:
+
+```cpp
+if (ptr_cache_lookup(ip, cached)) return cached;
+bool ok = resolve_ptr_via_configured_dns(ip, domain);
+ptr_cache_store(ip, ok ? domain : "");
+```
+
+A miss is cached too (empty string), so repeated PTR misses for the same host during a
+scan don't repeat the DNS round-trip. Resolution itself honors whichever resolver tier is
+active: custom DNS-over-TLS servers first, then plain custom DNS servers, then the system
+resolver. Used both for target-hostname annotation in output and by traceroute's per-hop
+reverse-DNS.
+
+---
+
+## 5. Public database enrichment
+
+Implemented in `public_db.cpp`/`public_db.hpp`, both gated behind `libcurl` + `nlohmann::json`.
+
+- **Shodan InternetDB** — `--enum` sets `config.use_shodan_enum`.
+  `fetch_shodan_info(ip)` queries Shodan's free InternetDB endpoint per target and
+  `display_shodan_info()` renders the JSON (open ports, hostnames, vulns, tags) to the
+  terminal. Can be combined with an active scan or run standalone.
+
+- **SecurityTrails subdomain enumeration** — `--trail <api-key>` sets
+  `config.use_trial_api`, `config.trial_api_key`, and `config.expect_domain_for_trial =
+  true` (the target is expected to be a domain, not a bare IP).
+  `fetch_subdomains_from_api()` / `fetch_subdomains_from_api_no_jq()` pull the subdomain
+  list for the domain and feed the results back into the target list. ``` shiv abc.com
+  --trail <api-key>            # subdomain enumeration only shiv abc.com -sS -Pn --trail
+  <api-key>     # enumerate, then scan every subdomain ```
+
+---
+
+## 6. Service / version detection
+
+The largest single subsystem (`control.cpp`, ~5,300 lines), enabled with `-sV`. Every flag
+below is a no-op unless `-sV` is also given.
+
+### 6.1 Core probing
+
+| Flag | Behavior |
+|---|---|
+| `-sV` | Enable service/version detection on open ports |
+| `--sv-timeout <sec>` | Read timeout once connected (default: 3) |
+| `--udp` | **UDP probing**: probe UDP instead of TCP |
+| `--force-raw` | **Banner-grab-only mode**: skip HTTP/TLS probes entirely |
+| `--force-http` | **Forced HTTP probing**: force a plaintext HTTP GET regardless of port |
+| `--force-https` | **Forced HTTPS probing**: force a TLS+HTTP GET regardless of port |
+
+### 6.2 TCP probing
+
+Default path: a `capture_tcp()` connect-and-read banner grab (`connect_with_timeout()` +
+`set_io_timeouts()`), used when the port doesn't look like TLS/HTTP and `--force-*` isn't
+set. `MethodDecision decide_method(port, probe_file_info, force_udp)` chooses TCP vs UDP
+vs a protocol-specific capture routine (there's also a dedicated `capture_mqtt()` path).
+
+### 6.3 TLS verification, custom CA, mutual TLS, SNI override
+
+- `--tls-verify` — enforce certificate validation (off by default;
+  `capture_ssl_permissive()` is used otherwise so scanning self-signed/misconfigured
+  hosts still yields a fingerprint).
+- `--tls-ca <file>` / `--tls-ca-path <dir>` — PEM bundle or hashed CA directory for verification.
+- `--tls-cert <file>` / `--tls-key <file>` — client certificate/key for mutual TLS.
+- `--tls-sni <name>` — override the SNI hostname sent in the ClientHello.
+- `--host <value>` — **HTTP Host-header override**, independent of SNI.
+
+### 6.4 TLS certificate extraction
+
+`extract_tls_cert_info()` pulls subject/issuer (`x509_name_to_str`), validity window
+(`asn1_time_to_str`), Subject Alternative Names (`extract_sans`), and serial/fingerprint
+(`hex_encode`) out of the peer certificate via OpenSSL's `X509`/`ASN1_TIME` APIs.
+
+### 6.5 HTTP response parsing
+
+`control.cpp` parses raw HTTP responses without a full HTTP client:
+- Status line and status code (`extract_status_line`, `extract_status_code`)
+- Header lookup by name (`extract_header`)
+- Page `<title>` extraction (`extract_title`)
+- Redirect chains (`is_redirect`, `extract_location`, `follow_redirects_fp`, including SPA
+  client-side redirect detection via `extract_spa_locations`/`has_spa_redirect`)
+- Body decompression (`decompress_body`) so gzip/deflate-encoded bodies are still
+  fingerprintable
+- Asset/manifest link discovery (`extract_asset_paths`, `scan_link_rel_manifest`) and
+  interesting-path heuristics (`path_looks_interesting`, `basename_looks_interesting`) used
+  to pull a second asset for deeper fingerprinting
+
+### 6.6 Signature matching (two-stage)
+
+1. **Base nmap-style probe/response signature matching**: the `AllProbes`/`probe.cpp`
+   database stores probe strings and regex-style match rules (nmap-services-probes
+   style), matched against the raw banner/response.
+2. **Dynamic platform signature matching (second-stage classification)**: after the base
+   match, `platform_signatures()` / `PlatformSignatureSet` runs a secondary pass over the
+   assembled `HttpFingerprint` (headers, title, body signals, cookies, asset paths) to
+   classify the underlying platform/framework beyond what the raw banner alone reveals.
+   `make_http_fingerprint()` builds this struct and `merge_http_fingerprints()` combines
+   signals gathered from the base page and any followed asset/redirect.
+
+`--verbose` prints the intermediate version-detection diagnostics (which probes were tried,
+what matched) rather than just the final result line.
+
+---
+
+## 7. IPv6 dual-stack packet support
+
+The packet-build and send/receive paths are dual-stack throughout rather than IPv6 being
+bolted on:
+- `PacketTask` carries **both** `sockaddr_in dest` and `sockaddr_in6 dest6`, selected by
+  an `is_ipv6` flag, with matching constructors for each address family.
+- `send_tcp_packets()` accepts a second, optional IPv6 socket/source-address pair
+  (`int sock6 = -1, const uint8_t* src_ip6 = nullptr`) alongside the IPv4 socket, so a
+  single batch-send call can carry a mix of v4 and v6 targets.
+- `pseudo_hdr` (IPv4) and `pseudo_hdr6` (IPv6, RFC 2460 §9.1 layout) are distinct structs
+  used for TCP checksum computation over each address family's pseudo-header.
+- `SlotMeta` / `SlotMeta6` mirror each other for the io_uring receive path (`sockaddr_in`
+  vs `sockaddr_in6`, matching `iovec`/`msghdr`/cmsg buffers), and `IPv6Key`/`IPv6KeyHash`
+  give the receive-side demux table a raw 16-byte-address key type for IPv6 flows.
+- Host discovery, ARP resolution, traceroute (`run_traceroute` / `run_traceroute6`), and
+  `-sn`/`-sn6` all have explicit IPv6 counterparts rather than a shared code path that
+  assumes v4.
+
+---
+
+## 8. IPv6 extension-header manipulation
+
+IPv6-only header controls, all parsed through dedicated functions in `parser.cpp` into a
+shared `Ipv6ExtHeaderOptions` struct (`scan.hpp`). Constants are defined against RFC 8200
+§5.2 and the IANA option-type registry.
+
+| Flag | Header | Values |
+|---|---|---|
+| `--hop <opt>[:<val>]` | **Hop-by-Hop Options** | `alert:0\|1`, `jumbo:N`, `pad:N`, `unknown:N` |
+| `--dest <opt>[:<val>]` | **Destination Options** | `home[:<addr>]`, `tunnel:N`, `pad:N`, `malformed`, `unknown:N` |
+| `--route <spec>` | **Routing header** | `0:N` (Type0, N segments, deprecated per RFC 5095), `2` (Type2/MIPv6), `srh:N` (Segment Routing, RFC 8754), or a bare N for an intentionally invalid type |
+| `--ah <mode>` | **Authentication Header** | `yes`, `badspi`, `noicv`, `badlen`, `seq0` |
+| `--esp <mode>` | **ESP header** | `yes`, `badpad`, `badspi`, `noiv`, `bad` |
+| `--flow <value>` | **Flow Label manipulation** | `0`–`1048575` (20-bit field), `rand`, or `inc` (increment per packet) |
+| `--chain <opt>[:<val>]` | **Extension-header chain ordering/duplication** | `rand`, `reverse`, `custom:AH,ESP,HBH`, `dup:hop\|dest\|route\|ah[:N]`, `unknown:N` |
+| `--stop <position>[:<val>]` | **Early chain termination** | `first`, `hop`, `dest[:N]`, `route`, `all`: inserts Next-Header = 59 ("No Next Header", RFC 8200 §5.7) at the given position |
+
+Implementation limits enforced at parse time: segment count capped at
+`IP6_ROUTE_SEG_MAX = 16`, chain duplication capped at `IP6_CHAIN_DUP_MAX = 8`, Hop-by-Hop
+and Destination padding capped at 256 bytes each, and every constructed extension header
+is bounded by `IP6_EXT_HDR_CAP = 320` bytes per header.
+
+---
+
+## 9. TCP scan-type / flag-combination engine
+
+Every scan type maps to a `ScanType` enum value and a `{name, flags, expects_rst,
+analyzes_window}` entry in `PacketTask::ScanInfo::get_scan_map()` (`scan.hpp`), which
+drives both packet construction and response classification.
+
+### 9.1 Standard scan types
+
+| Flag | Scan | TCP flags set |
+|---|---|---|
+| `-sS` | SYN (default) | `SYN` |
+| `-sF` | FIN | `FIN` |
+| `-sA` | ACK | `ACK` |
+| `-sN` | NULL | *(none)* |
+| `-sX` | XMAS | `FIN, PSH, URG` |
+| `-sW` | WINDOW | `ACK` (classified by returned window size, `analyzes_window = true`) |
+| `-sM` | MAIMON | `FIN, ACK` |
+
+### 9.2 Additional flag-based scan types
+
+| Flag | Scan | TCP flags set |
+|---|---|---|
+| `-sCW` | CWR | `CWR` |
+| `-sE` | ECE | `ECE` |
+| `-sUG` | URG | `URG` |
+| `-sPH` | PSH | `PSH` |
+
+### 9.3 Custom named scan combinations
+
+Non-standard flag combinations exposed as first-class named scans (mythological naming):
+
+| Flag | Scan | TCP flags set |
+|---|---|---|
+| `-sH` | HANUMAN | `CWR, PSH, URG` |
+| `-sK` | KAKABHUSUNDI | `ECE, SYN, CWR` |
+| `-sG` | GANESH | `SYN, ECE` |
+| `-sR` | RAM | `SYN, CWR, PSH` |
+| `-sD` | GARUD | `SYN, URG, CWR` |
+| `-sJ` | JATAYU | `SYN, CWR` |
+
+Each scan type additionally declares whether it "expects" a RST as the definitive signal
+of a closed port (`expects_rst`): used by the port-state classifier in §18. All ten
+non-SYN scan types (FIN, NULL, XMAS, MAIMON, CWR, ECE, URG, PSH, HANUMAN, KAKABHUSUNDI)
+are collected in `get_rst_expecting_scans()`; GANESH/RAM/GARUD/JATAYU behave like SYN
+variants for classification purposes.
+
+---
+
+## 10. TCP option manipulation
+
+| Flag | Option | Default | Range/Notes |
+|---|---|---|---|
+| `--mss <value>` | **Maximum Segment Size** | 1460 | 0–66666 |
+| `--ws <value>` | **Window Scale** | 7 | 0–500 (internally clamps to a `uint8_t` shift count) |
+| `--sack <on\|off>` | **SACK permitted** | on | accepts `on/1/yes/true` or `off/0/no/false` |
+| `--t <value>` | **Timestamp option (TSval)** | 1234567 | 0–100000000 |
+| `--tsecr <value>` | **Timestamp echo-reply (TSecr)** | 0 | decimal or `0x`-prefixed hex |
+| `--nops <count>` | **NOP padding** | 1 | 0–300 |
+| `--inj-tfo-cookie <val>` | **TCP Fast Open cookie injection** | — | see below |
+| `--tcp-ao [kid:rnext:maclen]` | **TCP Authentication Option** (kind 29) | `1:1:12` | optional `keyid:rnextkeyid:maclen`, e.g. `--tcp-ao 1:1:16` |
+| `--tcp-mtcp` | **Multipath TCP capability** | off | adds an MP_CAPABLE option (kind 30) |
+| `--win-size <value>` | TCP window size | 65535 | 0–100000 |
+| `--seq-num <value>` | TCP sequence number | random | 0–4294967295 |
+
+**TFO cookie injection** (`--inj-tfo-cookie`) supports three explicit sub-forms plus
+legacy auto-detection:
+
+- `len:N` — random cookie of N bytes; N is auto-corrected to odd (even lengths are
+  incremented by 1) and floored at 5 bytes: the help text notes an *even* length is
+  useful as a deliberate TCP-stack-confusion test case.
+
+- `str:S` — literal string cookie `S`.
+
+- `hex:H` — hex-encoded cookie `0xH`.
+- Bare numeric/hex/string values are auto-classified for backward compatibility (a
+  `0x`-prefixed value is treated as legacy hex; a small plain integer becomes a random
+  length; anything else is a literal string).
+
+`estimate_packet_wire_bytes()` (`scan.hpp`) accounts for every one of these options when
+computing the real on-wire packet size (word-aligned, capped at 40 bytes of TCP options),
+which feeds `--packet-length`'s truncation/padding logic (§12).
+
+---
+
+## 11. IP header field control
+
+| Flag | Field | Default | Notes |
+|---|---|---|---|
+| `--ttl <value>` | **TTL** | 64 | 0–259 accepted at parse time (values above 255 are rejected further down the pipeline as invalid on the wire, but the parser's ceiling is 259) |
+| `--dscp <value\|name>` | **DSCP/TOS field (DSCP half)** | BE (0) | accepts numeric (`0`–`63`) or named classes: `BE`, `CS1`–`CS7`, `AF11`–`AF43`, `EF`, `VA` |
+| `--ip-tos <hex>` | **Raw IP TOS byte (DSCP+ECN combined)** | — | full byte, e.g. `0xB8` = EF+Non-ECT, `0x88` = AF41+Non-ECT; ECN sub-field: `00`=Non-ECT, `01`=ECT(1), `10`=ECT(0), `11`=CE |
+| `--ip-id <mode>` | **IP-ID generation strategy** | `random` | `random`, `sequential`, `zero`, `constant` (pair with `--ip-id <hex\|dec>` value), `iprofile` (per-destination-IP derived), `time` (µs-timestamp-derived) |
+| `--ip-rsa` | **IP Router Alert option** | off | RFC 2113 |
+| `--ip-security <0xNN>` | **IP Security Option (IPSO)** | `0x01` | RFC 1108 |
+| `--ip-flags <hex>` | IP fragment-flag control | `0x4000` | `0x4000`=DF, `0x2000`=MF, `0x0000`=neither (help text notes this is a "fake claim": it sets the flags field independent of actual fragmentation behavior) |
+
+`IpIdMode` is a first-class enum (`RANDOM`, `SEQUENTIAL`, `ZERO`, `FIXED`, `IPROFILE`,
+`TIME`) consumed directly by the packet builder: `iprofile` mode derives a distinct,
+stable ID sequence per destination IP (useful for consistent OS-fingerprinting-style
+probing), `time` mode derives the ID from microsecond timestamp bits.
+
+---
+
+## 12. Custom payload & packet-size control
+
+- **Custom payload injection** — `--data <string>` sets `config.custom_data` /
+  `config.use_custom_data = true`; the string, hex, or number supplied is sent verbatim
+  as TCP payload.
+
+- **Random payload generation** — `--data-length <size>` (0–1000 bytes) generates that
+  many random payload bytes (`config.generate_random_data = true`); mutually exclusive
+  with `--data`.
+
+- **On-wire packet-length pinning** — `--packet-length <N>` (40–65535 bytes) via `PacketLengthConfig`/`parse_packet_length()`. Behavior:
+  - `N` > natural size → pads with null bytes as TCP payload (an honest, larger length).
+  - `N` < natural size → truncates from the tail (payload first, then TCP options); the
+    TCP data-offset field is recalculated automatically so the packet stays well-formed.
+  - `N` == natural size → no-op.
+  - Floor is 40 bytes (bare IP+TCP header, no options/payload): the docs are explicit
+    that Linux always rewrites the IP header's Total Length field to match the real
+    packet on `IP_HDRINCL` sockets, so there is **no** "fake length" mode; only the
+    actual wire size can change.
+
+---
+
+## 13. Checksum manipulation
+
+- **Full invalid checksum** — `--badsum` (bare, auto-generates an invalid value) or
+  `--badsum <hex>` (e.g. `--badsum 0xffff`) forces a deliberately wrong TCP checksum.
+
+- **Partial/varied corruption strategies** — `--prsum <strategy>` selects one of a large
+  set of partial-corruption modes rather than a single flip: `lower`, `upper`,
+  `bitflip`, `middle`, `swap`, `incremental`, `pattern`, `rfc1141`, `seq-tied`,
+  `port-tied`, `carry-break`, `valid-ish`, `null`, `msb`, `lsb3`, `goodbye`,
+  `timestamp-lie`, `ones-complement`, `walking-bit`, `entropy`: each corrupts the
+  checksum in a distinct, reproducible way (e.g. `seq-tied`/`port-tied` derive the
+  corrupted value from the packet's own sequence number or port so it's deterministic
+  per-probe, `ones-complement` and `carry-break` specifically target checksum-algorithm
+  edge cases).
+
+---
+
+## 14. IP fragmentation & reassembly-evasion
+
+- **IP fragmentation** — `-f <size>` enables fragmentation (`config.use_fragmentation`)
+  with a fragment size in the range 8–65528 bytes, **must be a multiple of 8** per RFC
+  791.
+
+- **Out-of-order fragments** — `--frag ofo` sends fragments in a shuffled, non-sequential order.
+
+- **Zero-offset-last fragment** — `--frag zof` sends the zero-offset (first) fragment last in the stream, after later-offset fragments.
+
+- **Overlapping fragments** — `--frag lap` sends fragments whose byte ranges overlap, testing target reassembly-conflict handling.
+
+- **MTU constraint** — `--mtu <value>` (valid range 22–65535) caps fragment size to a simulated path MTU.
+
+`--frag` requires one of `ofo`/`lap`/`zof`; an empty/omitted argument is rejected with a
+usage error listing the three options.
+
+---
+
+## 15. Custom Ethernet/VLAN framing
+
+All controlled by `EthArpOptions` (`scan.hpp`), applied to the raw Ethernet frame Shiv
+constructs for ARP resolution and (where applicable) the outbound packet:
+
+| Flag | Feature | Default |
+|---|---|---|
+| `--src-mac <mac>` | **Source MAC spoofing** | interface's real MAC |
+| `--dst-mac <mac>` | **Destination MAC override**: skips ARP entirely and uses this MAC | ARP-resolved |
+| `--ether-type <val>` | **Custom EtherType** for the ARP frame (hex or decimal) | `0x0806` (ARP) |
+| `--vlan <id>` | **Single 802.1Q VLAN tagging** | none; id range 1–4094 |
+| `--vlan-stack <id1,id2>` | **Double-tagged QinQ** | none |
+| `--ether-dst-multicast <type>` | **Multicast destination framing** | none; `type` ∈ `{ipv4-all, stp, lldp, all-nodes}` mapping to `01:00:5e:00:00:01`, `01:80:c2:00:00:00`, `01:80:c2:00:00:0e`, `33:33:00:00:00:01` respectively |
+| `--ether-padding <size\|random>` | **Ethernet frame padding** | 0; `random` pads with a randomized-content, fixed 16-byte default length |
+
+MAC addresses are validated with `parse_mac()` and expected in `aa:bb:cc:dd:ee:ff` format;
+malformed values are rejected at startup rather than silently ignored.
+
+---
+
+## 16. Per-attempt source-port control
+
+Two independent mechanisms, both indexed by *attempt number* (0 = initial send, 1–5 =
+retries 1 through 5), backed by `SportRangeConfig`/`GsportConfig` (`scan.hpp`) and parsed
+by `parse_gsport_config()`/`parse_sport_range_config()` (`parser.cpp`):
+
+- **Fixed source port per retry attempt** — `-g <port>` or `-g N:<port>[,N:<port>...]`.
+  A bare `<port>` sets the fixed source port for the *initial* send only (default 443);
+  `N:<port>` fixes a single numbered attempt. Example: `-g
+  0:443,1:22,2:8080,3:53,4:21,5:110`.
+
+- **Source-port range per retry attempt** — `--sport-range <min>-<max>` or
+  `--sport-range N:<min>-<max>[,N:<min>-<max>...]`. A bare range applies to all six send
+  attempts; `N:<min>-<max>` overrides just attempt N, and any attempt not covered keeps
+  its default web-port fallback (`RETRY_WEB_SPORTS = {–, 80, 8080, 8000, 8443, 9443}`
+  for attempts 1–5). An explicit `--sport-range` entry for a given attempt overrides
+  that attempt's fixed default.
+
+`fast_uniform_port()` (`scan.hpp`) does the actual uniform-random port selection within a
+configured range using a bias-corrected 64-bit-multiply rejection sampling technique
+(Lemire's method) rather than modulo, avoiding low-order bias.
+
+---
+
+## 17. Host discovery
+
+| Flag | Mode |
+|---|---|
+| `-sn` | **ICMP echo discovery**: discover alive hosts (IPv4) without a port scan |
+| `-sn6` | **ICMPv6 echo discovery**: IPv6 equivalent |
+| `-Pn` | **Skip-discovery mode**: skip the target ping probe entirely and scan every listed target unconditionally |
+
+`perform_sn_discovery()` (`handler.cpp`) drives host discovery and also populates a MAC
+cache (`std::unordered_map<uint32_t, std::string> mac_cache_out`) as a side effect on the
+local subnet, feeding both **ARP-based discovery** (on-link IPv4 targets, via
+`arp_handler.cpp`'s `send_arp_request`/`receive_arp_reply`) and **NDP-based discovery**
+(on-link IPv6 targets, via ICMPv6 neighbor solicitation). Off-link targets fall back to
+ICMP/ICMPv6 echo. Typical combinations from the help text:
+```
+shiv -sn 192.168.1.0/24                 # discover alive hosts only
+shiv -sn -sS -Pn 192.168.1.0/24         # discover, then scan only what responded
 ```
 
 ---
 
- Emergency cleanup
+## 18. Port-state classification & response processing
 
-On termination/crash, try to clean pending operations and exit rings gracefully:
-```c
-void emergency_cleanup(std::vector<io_uring*> rings_to_exit) {
-    for (io_uring* ring : rings_to_exit) {
-        if (!ring) continue;
-        struct io_uring_cqe *cqe;
-        while (io_uring_peek_cqe(ring, &cqe) == 0) {
-            io_uring_cqe_seen(ring, cqe);
-        }
-        io_uring_queue_exit(ring);
-    }
-}
-```
-Wrap with try/catch or equivalent to avoid throwing further errors during cleanup.
+Every port's outcome is tracked in a `PortState` struct (`scan.hpp`) through its full
+attempt lifecycle (`retry_count`, `used_src_ports[6]`, `rtt_measured`, `ewma_rtt`,
+`final_state_determined`) and reported via `PortReportedState { None, Open, Closed,
+Filtered }`.
 
----
+- **Open/closed/filtered/unfiltered/confused classification** — driven by each
+  `ScanType`'s `expects_rst`/`analyzes_window` flags (§9): a RST reply means *closed*
+  for RST-expecting scan types but is the *positive* open/closed discriminator for
+  SYN-style scans; no reply after full retry exhaustion means *filtered*; a returned
+  window size of zero vs. nonzero is the open/closed signal specifically for WINDOW
+  scans (`analyzes_window = true`). "Unfiltered"/"confused" outcomes arise from
+  ACK-scan-style probes where a RST indicates unfiltered but no clear open/closed
+  distinction is possible.
 
- Graceful termination checks
+- **ICMP admin-prohibited reason detection** — `IcmpFilterReason` enumerates the
+  specific ICMP type/code pairs that explain a filtered result: `NetAdminProhibited`
+  (type 3 code 9), `HostAdminProhibited` (type 3 code 10), `CommAdminProhibited` (type 3
+  code 13, iptables REJECT), plus scan-aborting fatal codes (`ProtoUnreachable`,
+  `SrcRouteFailed`, `NetUnknown`, `HostUnknown`, `SrcHostIsolated`, `HostPrecViolation`,
+  `NoRoute`) and non-fatal warnings (`FragNeeded`, `TtlExpired`,
+  `FragReassemblyTimeout`, `BadSpi`). `RecPross::icmp_filter_reasons` maps each affected
+  port to its specific reason, and `icmp_warnings` accumulates the non-fatal ones for an
+  end-of-scan summary.
 
-Always check `terminate_flag` in loops that:
-- Prepare and submit SQEs.
-- Wait for completions.
-That allows the scanner to stop promptly and free resources.
-
----
-
- Recommended scanner submit strategy (summary)
-
-1. Proactive:
-   - Use appropriate batch sizes (`TCP=16`, `ARP=64`).
-   - Allocate a queue depth that scales with load (e.g. 32–128).
-   - Check termination before submitting.
-
-2. Detect:
-   - Check `io_uring_submit()` return value.
-   - Track `submitted` vs `completed`.
-   - Use timeouts (2s for ARP, 5s for TCP as examples).
-
-3. Recover:
-   - Release buffers on failures (no leaks).
-   - Process completions to free SQ space.
-   - Clean up partial submissions and continue where possible.
-
-4. Report:
-   - Log error messages with `strerror(errno)`.
-   - Log timeout and partial-completion warnings.
+The receive-side demux itself is validated against four independent checks per incoming
+packet: right port, right source port, right ACK/seq token, not a stale RST: each
+individually counted in `DemuxDebugCounters` (see §23 for how to observe this live).
 
 ---
 
- Quick checklist before adding a new submit flow
+## 19. Network-namespace isolation
 
-- [ ] Confirm batch size does not exceed SQ depth.
-- [ ] Confirm you release buffers on every error path.
-- [ ] Add timeout guard when waiting for completions.
-- [ ] Add termination checks in all loops.
-- [ ] Add clear logging for submit failures and timeouts.
+Implemented in `netns_split.cpp`/`netns_split.hpp`, activated with `--split`.
 
----
+- **Namespace + macvlan device creation** — `--split` runs the entire scan inside an
+  isolated network namespace bridged off a physical interface via a macvlan device
+  (default device name `shivmv0`, `SplitNsConfig::veth_name`). Requires at least one of
+  `--split-ip`/`--split-ip6` (with matching gateway); both may be set for dual-stack. |
+  Flag | Purpose | |---|---| | `--split-ip <ip/prefix>` | IPv4 address for the namespace
+  | | `--split-gw <ip>` | IPv4 gateway for the namespace | | `--split-ip6 <ip/prefix>` |
+  IPv6 address for the namespace | | `--split-gw6 <ip>` | IPv6 gateway for the namespace
+  | | `--split-mac <mac>` | MAC address for the namespace's macvlan device | |
+  `--split-iface <iface>` | physical interface to bridge off (default: `--interface` or
+  auto-detect) |
 
-# io_uring_peek_cqe()
+- **Automated outbound-RST blocking** — `block_outbound_rst()`/`unblock_outbound_rst()`
+  install and tear down a firewall rule suppressing the kernel's own automatic RSTs for
+  raw-socket traffic inside the namespace (otherwise the real TCP stack would kill
+  connections Shiv is deliberately half-opening). Managed automatically via
+  `RstBlockGuard`, a RAII scope guard that blocks on construction and unblocks on
+  destruction (including on early return or exception).
 
-## 1. What `io_uring_peek_cqe()` does
-
-- Checks for a completion queue entry (CQE) without blocking.
-- Intended for tight polling loops where you want to avoid syscalls.
-- Returns immediately:
-  - 0 when a CQE is available (success).
-  - -EAGAIN when no completion is present (normal).
-  - Other negative values indicate errors.
-
-High-level behavior:
-1. Read a memory location (CQ tail/head) to see if a completion exists.
-2. If present, return a pointer to the CQE for processing.
-3. No syscall is performed when there is no completion — only memory reads.
-
----
-
-## 2. Basic usage patterns
-
-Main receive loop (peek, process, acknowledge):
-```c
-struct io_uring_cqe *cqe;
-if (io_uring_peek_cqe(&ring, &cqe) == 0) {
-    // Packet received — process it
-    int bytes = cqe->res;
-    process_packet(...);
-    io_uring_cqe_seen(&ring, cqe); // acknowledge completion
-} else {
-    // No packet yet — continue loop or do other work
-}
-```
-
-ARP send completion loop (wait-with-polling + sleep):
-```c
-int processed = 0;
-while (processed < submitted && !terminate_flag) {
-    struct io_uring_cqe *cqe;
-    if (io_uring_peek_cqe(ring, &cqe) == 0) {
-        // Send completed
-        if (cqe->res < 0) {
-            std::cerr << "ARP send failed: " << strerror(-cqe->res) << "\n";
-        }
-        io_uring_cqe_seen(ring, cqe);
-        processed++;
-    } else {
-        // No completion yet — back off a bit to avoid busy-spin
-        std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
-    }
-}
-```
+- **Persisted split-namespace configuration loading** — `load_split_conf()` reads a
+  standing configuration from `/usr/share/shiv/shiv_split.conf`
+  (`kDefaultSplitConfPath`, `SplitFileConf` struct) so a namespace identity
+  (MAC/IPv4/IPv6/gateways) can be defined once and reused across invocations without
+  re-specifying every `--split-*` flag; CLI `--split-mac` etc. still override the file's
+  values when both are present.
 
 ---
 
-## 3. What `peek_cqe()` actually does (conceptual)
+## 20. State-machine scan (full 4-way handshake)
 
-CQ memory layout (conceptual):
-```
-CQ Ring:
-[ Result1 ][ Result2 ][ Empty ] ...
-            ^
-            tail/head pointer checked by peek_cqe()
-```
-
-Pseudo-implementation:
-```c
-int io_uring_peek_cqe(struct io_uring *ring, struct io_uring_cqe **cqe_ptr) {
-    if (ring->cq.khead != ring->cq.ktail) {
-        *cqe_ptr = &ring->cq.cqes[ring->cq.khead & ring->cq.kring_mask];
-        return 0;   // completion found
-    }
-    return -EAGAIN; // no completion, no syscall
-}
-```
-- Important: this is a memory-only check — no syscall when no completions exist.
+`-G` performs a genuine **4-way handshake** state-machine scan (`config.graceful_scan =
+true`, disables `fast_scan`) rather than a raw-flag half-open probe: SYN → SYN/ACK →
+ACK → (application-appropriate) FIN/ACK teardown, executed **inside the split
+namespace** so the kernel's own TCP stack doesn't interfere with or duplicate Shiv's
+handshake tracking (the outbound-RST-blocking guard from §19 applies here). This gives
+definitive open/closed answers (a true completed connection, not an inference from a
+single packet exchange) at the cost of being noisier and slower than a SYN scan.
 
 ---
 
-## 4. Wait-mode vs Peek-mode (latency vs CPU)
+## 21. Traceroute
 
-- Wait mode (blocking): sleep until a completion arrives → higher latency when used incorrectly (example: 10 ms).
-- Peek mode (polling): check frequently (example: every 1 ms) → lower latency but needs controlled backoff to avoid CPU burn.
-- Scanner typical compromise: short sleep between peeks (e.g., 100–1000 µs) depending on load.
+`--traceroute` (`traceroute.cpp`/`traceroute.hpp`), driven by `run_traceroute()` /
+`run_traceroute6()` and a `TracerouteOptions` struct (`max_hops` default 30,
+`probes_per_hop` default 3, `timeout_ms` default 1000 per probe).
 
----
+- **TTL-ramp hop probing** — sends probes with increasing TTL (1..`max_hops`) until the destination responds or the hop ceiling is hit.
 
-## 5. Monitoring multiple rings
+- **Per-hop RTT over multiple probes** — each `TracerouteHop` stores a
+  `std::vector<TracerouteProbe>` (one `{responded, rtt_ms}` entry per probe at that
+  TTL), so multiple RTT samples per hop are retained, not just an average.
 
-Typical scanner uses separate rings for different purposes:
-- send_ring: completions for send operations
-- recv_ring: completions for receive operations
+- **Reverse-DNS per hop** — `resolve_dns = true` by default, reusing the shared PTR cache from §4.
 
-Use `io_uring_peek_cqe()` on each ring without blocking, so you can:
-- Handle send completions (free buffers, check errors).
-- Handle receive completions (process packets, resubmit receives).
-- Avoid being blocked waiting on one ring while the other has work.
+- **MPLS label-stack decoding** — `MplsLabelEntry {label (20-bit), exp (3-bit CoS), bos,
+  ttl}` decodes RFC 4950 ICMP extensions when a hop's response includes an MPLS label
+  stack.
 
-Pattern:
-```c
-// check send ring
-if (io_uring_peek_cqe(send_ring, &cqe) == 0) { handle_send(cqe); io_uring_cqe_seen(send_ring, cqe); }
+- **GeoIP/ASN/ISP enrichment** — `GeoIspInfo {asn, isp, org, country, region, city, lat, lon}` per hop, gated by `resolve_geoip = true`.
 
-// check recv ring
-if (io_uring_peek_cqe(recv_ring, &cqe) == 0) { handle_recv(cqe); io_uring_cqe_seen(recv_ring, cqe); }
-```
+- **Destination/unreachable detection** — `TracerouteHop::is_destination` and
+  `::unreachable` distinguish "reached the target" from "got an ICMP Destination
+  Unreachable en route," with an empty `ip` field meaning every probe at that TTL simply
+  timed out.
 
----
-
-## 6. Pooling loop (common scanner pattern)
-
-A typical polling loop that processes CQEs, checks timeouts, resubmits receives, and yields CPU:
-```c
-while (!port_states.empty() && !terminate_flag) {
-    struct io_uring_cqe *cqe;
-
-    // 1) Non-blocking peek + process
-    if (io_uring_peek_cqe(&ring, &cqe) == 0) {
-        process_packet(cqe);
-        io_uring_cqe_seen(&ring, cqe);
-
-        // Immediately resubmit receive
-        io_uring_prep_recvmsg(...);
-        io_uring_submit(&ring);
-    }
-
-    // 2) Check port/timeouts
-    check_port_timeouts();
-
-    // 3) Tiny sleep to avoid 100% CPU
-    std::this_thread::sleep_for(std::chrono::microseconds(1000));
-}
-```
+`print_traceroute_results()` renders the hop table including geo/ASN annotations.
 
 ---
 
-## 7. Return codes — how to interpret them
+## 22. Anomaly / OS-fingerprint analysis
 
-- 0: success — `cqe` now points to completion data. Use `cqe->res` and `io_uring_cqe_get_data(cqe)`.
-- -EAGAIN: no completion yet — not an error, just retry after a small delay or handle other work.
-- other negative: a real error (ring corruption, misuse). Log and handle:
-```c
-int ret = io_uring_peek_cqe(&ring, &cqe);
-if (ret < 0 && ret != -EAGAIN) {
-    std::cerr << "peek_cqe error: " << strerror(-ret) << "\n";
-    // take remedial action
-}
-```
+`anomaly_analysis.cpp`/`anomaly_analysis.hpp` runs lightweight statistical fingerprinting
+over the RTT/TTL/window data already collected during a scan (median, quantile, and MAD
+helper functions back this: `median_of`, `quantile`, `mad_of`, plus a `sigmoid`/`clamp01`
+scoring pair).
 
----
+- **TTL-based initial-TTL & hop-distance inference** — `display_ttl_analysis()` takes
+  the TTL Shiv sent, the TTL actually received back, and infers the target's likely
+  original TTL (rounding up to common stack defaults: 64/128/255) and therefore the
+  approximate hop distance to the target: a classic passive OS-fingerprinting signal,
+  surfaced without needing a full traceroute.
 
-## 8. Performance implications
-
-1. Traditional (select/poll):
-   - Each check usually invokes a syscall even if no data is ready → high syscall overhead.
-
-2. `io_uring_peek_cqe()` approach:
-   - Checking for completions is a memory read — zero syscall when idle.
-   - Allows frequent checks (low latency) with minimal syscall cost.
-   - Use short sleeps/backoff to balance latency vs CPU.
-
-Benefits:
-- Zero-syscall completion checks when idle.
-- Non-blocking: can send and receive concurrently.
-- Lower latency (ms-level checks vs longer waits).
-- CPU-efficient if small sleeps are used when idle.
-- Scales to multiple rings.
+- **Window-Size-Negotiation inconsistency detection** — `display_wsn_analysis()`
+  compares the window scale Shiv advertised against the window behavior observed across
+  a target's responding ports (via the `PacketDetails` map) and flags statistically
+  inconsistent negotiation patterns: useful for spotting load-balanced backends,
+  middleboxes rewriting TCP options, or spoofed/anomalous replies.
 
 ---
 
-## 9. Practical advice & pitfalls
+## 23. Debug/diagnostics subsystem
 
-- Always call `io_uring_cqe_seen()` after processing a CQE to advance the head and free CQ slots.
-- Avoid busy-spin: add micro-sleeps (100–1000 µs) when no work is available.
-- Tune sleep/backoff according to environment and latency requirements.
-- Monitor `cqe->res` for per-request errors and act accordingly (release buffers, log error).
-- When monitoring multiple rings, check all rings each iteration to avoid starving any ring.
-- If you need blocking waits, use `io_uring_wait_cqe()` or hybrid approaches — but beware of increased latency for other tasks.
+`--debug <mode>[,<mode>...]` (`debug.cpp`/`debug.hpp`), comma-separated, multiple modes at
+once:
 
----
+| Token | Output |
+|---|---|
+| `recv` | **Packet-level detail**: full detail of received packets |
+| `send` | **Packet-level detail**: full detail of sent packets |
+| `rtt` | **RTT calculation tracing**: `print_rtt_debug()` |
+| `wsn` (help text also shows `ttl`) | **WSN/TTL anomaly tracing**: window-size-negotiation and TTL anomaly detection output |
+| `demux` | **Receive-side demux decision tracing**: `print_demux_debug()`: live matched/dropped/reply decisions, *why* a reply was rejected, plus a per-batch summary (backed by `DemuxDebugEntry`/`DemuxDebugCounters`, §18) |
+| `strack` | **State-transition tracing**: `print_strack_debug()`: shows which retry attempt resolved each port (a port marked filtered on the initial SYN may still resolve on a later retry), backed by `StrackEntry`/`StrackCounters` |
 
-## 10. Quick checklist when adding peek-based handling
-
-- [ ] Use `io_uring_peek_cqe()` for non-blocking checks.
-- [ ] Always call `io_uring_cqe_seen()` after processing.
-- [ ] Add short backoff to avoid busy CPU loops.
-- [ ] Check `cqe->res` for errors and release buffers if needed.
-- [ ] Check all relevant rings each loop iteration.
-- [ ] Add termination checks (`terminate_flag`) in loops.
+Invalid tokens are rejected at parse time with the full valid-token list echoed back.
 
 ---
 
-# io_uring_wait_cqe_timeout()
+## 24. io_uring ring management
 
-## 1. What `io_uring_wait_cqe_timeout()` does
+Registered/fixed-file `io_uring` rings (`liburing`) drive both send and receive paths,
+configured through `GlobalSendCtx`/`GlobalRecvCtx` (`scan.hpp`).
 
-- Waits for a completion queue entry (CQE) with a user-specified timeout.
-- Blocks the caller until:
-  - A completion arrives (returns 0), or
-  - The timeout expires (returns -ETIME), or
-  - A different error occurs (returns another negative errno).
-- Useful when you want to wait for work but still bound latency with a maximum wait time.
+- **Global registered/fixed-fd send & recv rings** — `SEND_SOCK_FIXED_IDX = 0` /
+  `SEND6_SOCK_FIXED_IDX = 1` register the send sockets as fixed files so submissions
+  skip per-call fd lookup overhead.
 
-Prototype (conceptual):
-```c
-int io_uring_wait_cqe_timeout(struct io_uring *ring,
-                              struct io_uring_cqe **cqe_ptr,
-                              const struct __kernel_timespec *timeout);
-```
+- **Configurable ring depth** — `--send-uring <depth>` / `--rcv-uring <depth>`, each
+  restricted to a fixed allowed set: `{2, 4, 6, 8, 16, 32, 64, 128, 256, 512, 1024,
+  2048, 4096}` (`validate_uring_depth()`); default send depth is auto (1024), receive
+  depth is fully auto/dynamic.
 
-Return semantics:
-- 0: CQE available (success) — process `*cqe_ptr`.
-- -ETIME: timeout expired — no CQE within the given interval.
-- other negative: real error — inspect and handle.
+- **SQPOLL kernel-thread submission with poller-thread sharing** — `--sqpoll`
+  force-enables SQPOLL mode (a dedicated kernel thread polls the submission queue,
+  cutting `io_uring_enter` syscall volume); the poller thread is shared across the ring
+  set rather than one per ring.
 
----
+- **Automatic SQPOLL threshold activation** — SQPOLL auto-enables when adaptive pacing
+  sees more than `--sqpoll-threshold` total probes (default 300000, `hosts × ports`), or
+  : when pacing is fixed/non-dynamic instead of adaptive: when an estimated-duration
+  check (`estimate_scan_duration_ms()`) predicts a scan ≥ 8 seconds.
 
-## 2. Common uses in a scanner
-
-- ARP reply reception — wait briefly for ARP replies after sending requests.
-- TCP response reception — wait for SYN-ACK / RST / other flags after sending SYNs.
-- Hybrid loops where you want to wait for an event but still periodically perform housekeeping (timeouts, resubmits).
+- **Fallback send path if io_uring is unavailable** — the send path degrades to a
+  synchronous/blocking socket path when `io_uring` setup fails (older kernels,
+  restricted container seccomp profiles, etc.), rather than hard-failing the scan.
 
 ---
 
-## 3. ARP response example
-
-Wait for ARP reply with a timeout (pseudo-C):
-```c
-struct io_uring_cqe *cqe;
-struct __kernel_timespec timeout_ts = {
-    .tv_sec = 0,
-    .tv_nsec = 200 * 1000 * 1000  // 200 ms
-};
-
-int ret = io_uring_wait_cqe_timeout(ring, &cqe, &timeout_ts);
-if (ret == 0) {
-    // Got an ARP reply — process
-    int bytes = cqe->res;
-    if (bytes > 0) {
-        // Extract MAC address from ARP payload
-    }
-    io_uring_cqe_seen(ring, cqe);
-} else if (ret == -ETIME) {
-    // No ARP reply within timeout — host likely down / no reply
-    mark_no_response(host);
-} else {
-    // Unexpected error
-    fprintf(stderr, "wait_cqe_timeout error: %s\n", strerror(-ret));
-}
-```
-
----
-
-## 4. TCP response example (tick-based loop)
-
-Scanner pattern: send packets, then wait for replies with short ticks (e.g., 10 ms).
-```c
-while (!port_states.empty() && !terminate_flag) {
-    struct __kernel_timespec timeout_ts = {
-        .tv_sec  = 0,
-        .tv_nsec = 10 * 1000 * 1000  // 10 ms tick
-    };
-
-    struct io_uring_cqe *cqe;
-    int ret = io_uring_wait_cqe_timeout(&ring, &cqe, &timeout_ts);
-
-    if (ret == 0) {
-        // TCP packet received — process and acknowledge
-        process_response(..., cqe);
-        io_uring_cqe_seen(ring, cqe);
-    } else if (ret == -ETIME) {
-        // Tick expired — use this opportunity to check per-port timeouts
-        check_port_timeouts();
-    } else {
-        // Real error
-        fprintf(stderr, "wait_cqe_timeout error: %s\n", strerror(-ret));
-    }
-}
-```
-
----
-
-## 5. Tick model: short waits vs per-port timeouts
-
-- The `timeout` passed to `io_uring_wait_cqe_timeout()` is a loop tick — not the per-port RTT timeout.
-- Typical approach:
-  - Use a short tick (10 ms in examples) to periodically wake and perform bookkeeping.
-  - Track a per-port deadline (e.g., port-specific timeout like 50 ms or 200 ms).
-  - On each tick, check whether any port's deadline has been exceeded and mark it timed out if so.
-
-Illustrative timeline:
-- Time 0: send SYN to port 80, per-port timeout = 50 ms, start 10 ms tick
-- Time 10 ms: tick — 10 < 50 → continue waiting
-- Time 15 ms: packet arrives — kernel wakes program immediately, process response, mark open
-- Time 0..200 ms: for slow ports, multiple ticks occur until packet arrives or per-port deadline passes
-
-This model gives:
-- Prompt processing when kernel delivers a packet (no need to wait to next tick).
-- Fine-grained per-port timeouts while keeping loop wakeups cheap and bounded.
-
----
-
-## 6. Differences: peek_cqe() vs wait_cqe_timeout()
-
-- peek_cqe():
-  - Non-blocking memory-only check; returns immediately (0 or -EAGAIN).
-  - Good for ultra-low latency polling loops and when you have other work to do.
-  - Can lead to busy loops unless you add sleeps/backoff.
-
-- wait_cqe_timeout():
-  - Blocks (up to the timeout) waiting for an event — reduces spin/wake overhead.
-  - Good when you can tolerate short, bounded blocking and want predictable wake intervals.
-  - Combines the responsiveness of immediate wake on arrival with a bounded maximum sleep.
-
-Choose:
-- peek when you want to actively poll with custom backoff.
-- wait_cqe_timeout when you prefer a simpler loop that sleeps until work or until the tick expires.
-
----
-
-## 7. Handling return codes & errors
-
-- 0: success
-  - Process `cqe->res` and any user data.
-  - Call `io_uring_cqe_seen(ring, cqe)` after processing.
-
-- -ETIME: timeout
-  - Normal condition — use to drive per-port timeout checks and housekeeping.
-
-- other negative:
-  - Unexpected errors. Log and take remedial action (ring reset, emergency cleanup).
-
-Example:
-```c
-int ret = io_uring_wait_cqe_timeout(ring, &cqe, &timeout_ts);
-if (ret == 0) {
-    // handle completion
-} else if (ret == -ETIME) {
-    // handle tick
-} else {
-    fprintf(stderr, "wait_cqe_timeout failed: %s\n", strerror(-ret));
-    // consider emergency cleanup
-}
-```
-
----
-
-## 8. Pipeline and how it fits into scanning
-
-Typical pipeline:
-- Send packets → Wait for replies (wait_cqe_timeout) → Process results → Repeat
-
-Characteristics:
-- Immediate processing when kernel delivers a CQE.
-- Bounded sleeps allow periodic maintenance (timeouts, resubmits, logging).
-- Flexible per-port deadlines let you adapt to RTT and network conditions.
-
----
-
-## 9. Practical tips & pitfalls
-
-- Use short ticks (5–20 ms) for interactive scanning; tune based on target network RTT and CPU constraints.
-- Use per-port deadlines (based on RTT estimates / configured timeouts) rather than relying on the tick alone.
-- Always call `io_uring_cqe_seen()` after processing a CQE to free completion slots.
-- Distinguish between tick timeouts (-ETIME) and per-port timeouts — tick just triggers a bookkeeping pass.
-- Handle network errors reported in `cqe->res` (negative values) and free buffers promptly.
-- On severe or repeated errors, consider draining/downscaling or performing emergency cleanup on the ring.
-
----
-
-## 10. Benefits of wait-with-timeout in scanners
-
-- Prompt processing when responses arrive (kernel wakes immediately).
-- Controlled CPU usage (blocks while idle, unlike busy spin).
-- Predictable ticks for timeout handling and bookkeeping.
-- Works well with dynamic RTT-based timeouts and mixed network conditions.
-- Improves user experience by showing results as soon as they arrive.
-
----
-
-## 11. Quick checklist before using wait_cqe_timeout()
-
-- [ ] Choose a sensible loop tick (e.g., 5–20 ms) suited to your latency and CPU budget.
-- [ ] Track per-port deadlines independent of the tick.
-- [ ] Distinguish -ETIME (tick expiry) vs real errors (other negatives).
-- [ ] Call `io_uring_cqe_seen()` after processing each CQE.
-- [ ] Handle `cqe->res` error codes and release resources promptly.
-- [ ] Add `terminate_flag` checks to allow graceful shutdown.
-
----
-
-# io_uring_cqe_get_data() 
-
-## 1. What `io_uring_cqe_get_data()` does
-
-- Returns the user-supplied pointer (user_data) that was attached to the SQE when it was prepared.
-- Lets the application recover the exact buffer or context associated with a completed operation.
-- Eliminates ambiguity about which buffer belongs to which completion → prevents leaks and simplifies resource management.
-
-Prototype (conceptual):
-```c
-void *io_uring_cqe_get_data(struct io_uring_cqe *cqe);
-```
-
-Return semantics:
-- Returns the same pointer previously stored via `io_uring_sqe_set_data(sqe, ptr)` (or similar).
-- Use it to reclaim buffers, free context, or look up per-request state.
-
----
-
-## 2. Why this matters for a scanner
-
-Without attaching user data:
-- You may send thousands of packets and lose track of which buffer corresponds to which completion.
-- Leads to memory leaks or expensive global lookup schemes.
-
-With `io_uring_cqe_get_data()`:
-- Tag each SQE with the buffer pointer or a small context structure.
-- On completion, recover the exact pointer and return it to the pool immediately.
-
-Example workflow (high level):
-```c
-// Prepare send
-char *buf = pool.acquire();
-build_packet(buf, ...);
-io_uring_sqe_set_data(sqe, buf);
-io_uring_submit(ring);
-
-// Later, on completion
-struct io_uring_cqe *cqe;
-io_uring_wait_cqe(ring, &cqe);
-char *completed_buf = io_uring_cqe_get_data(cqe);
-pool.release(completed_buf);
-io_uring_cqe_seen(ring, cqe);
-```
-
----
-
-## 3. Typical scanner usage pattern
-
-- Allocate or acquire a buffer from a pool.
-- Build packet into buffer.
-- Attach buffer pointer to SQE via `io_uring_sqe_set_data()`.
-- Submit SQE(s).
-- On completion, call `io_uring_cqe_get_data()` to get the buffer pointer.
-- Release the buffer back to the pool.
-
-This maps 1:1 between operations and buffers with zero ambiguity.
-
----
-
-## 4. Minimal context struct (recommended)
-
-Often you want more than a pointer — include a tiny context struct with whatever metadata you need:
-
-```c
-struct send_ctx {
-    char *buf;
-    uint16_t port;
-    uint32_t seq_id;
-    // ... other small fields
-};
-
-struct send_ctx *ctx = pool_ctx.acquire();
-ctx->buf = pool_buf.acquire();
-build_packet(ctx->buf, ...);
-io_uring_sqe_set_data(sqe, ctx);
-
-// On completion:
-struct io_uring_cqe *cqe;
-io_uring_wait_cqe(ring, &cqe);
-struct send_ctx *done = io_uring_cqe_get_data(cqe);
-pool_buf.release(done->buf);
-pool_ctx.release(done);
-io_uring_cqe_seen(ring, cqe);
-```
-
-Advantages:
-- Single allocation for per-request state.
-- Avoids expensive global maps keyed by sequence numbers or addresses.
-- Cleaner and faster cleanup.
-
----
-
-## 5. Conceptual kernel/kernel-user flow
-
-- SQE: you set `sqe->user_data = your_ptr`.
-- Kernel copies `sqe->user_data` to the CQE when the request completes.
-- `io_uring_cqe_get_data(cqe)` returns that same pointer to userland.
-
-Visual:
-```
-[BUFFER POOL]
-┌─────────────┐
-│ Buffer A    │  ← io_uring_sqe_set_data(sqe1, Buffer A)
-│ Buffer B    │  ← io_uring_sqe_set_data(sqe2, Buffer B)
-│ Buffer C    │  ← io_uring_sqe_set_data(sqe3, Buffer C)
-└─────────────┘
-
-[KERNEL SENDS]
-┌──────────────┐
-│ Send Port 80  │  (uses Buffer A)
-│ Send Port 22  │  (uses Buffer B)
-│ Send Port 443 │  (uses Buffer C)
-└──────────────┘
-
-[COMPLETIONS]
-┌──────────────┐
-│ Port 80 done  │  → io_uring_cqe_get_data(cqe) == Buffer A
-│ Port 22 done  │  → io_uring_cqe_get_data(cqe) == Buffer B
-│ Port 443 done │  → io_uring_cqe_get_data(cqe) == Buffer C
-└──────────────┘
-
-[RETURN TO POOL]
-pool.release(Buffer A)
-pool.release(Buffer B)
-pool.release(Buffer C)
-```
-
----
-
-## 6. Performance benefits
-
-- Memory efficiency:
-  - Reuse a small pool of buffers (e.g., 1000) for tens or hundreds of thousands of packets.
-  - Avoids per-packet malloc/free overhead.
-
-- CPU efficiency:
-  - Minimal bookkeeping on completion — read pointer, release buffer.
-  - No expensive map lookups or synchronized structures if per-request context is contained in the pointer.
-
-Example:
-- Without pooling + user_data: 100k packets → 100k malloc/free operations (slow).
-- With pooling + user_data: 100k packets → 1k buffers reused many times (fast).
-
----
-
-## 7. Safety and best practices
-
-- Ensure the pointer you attach remains valid until the completion arrives. Never attach stack addresses that go out of scope.
-- If using contexts allocated from a pool, ensure proper lifetime and reentrancy (e.g., do not reuse until after `io_uring_cqe_get_data()` + `io_uring_cqe_seen()`).
-- Consider small struct contexts for extra metadata rather than bare pointers — reduces the need for external tables.
-- Check `cqe->res` for per-request success/failure before releasing resources. If `cqe->res` indicates an error, handle it appropriately (log, retry, release).
-- Always call `io_uring_cqe_seen()` after processing to advance the CQ head.
-
----
-
-## 8. Common pitfalls
-
-- Attaching pointers to objects that may be freed before completion → use pools or heap allocations with controlled lifetime.
-- Forgetting to release the buffer after completion → memory leak.
-- Storing large objects in `user_data` directly (size is limited on some APIs); instead, store a pointer to a context.
-- Assuming ordering between SQEs and CQEs — completions may arrive out of order; rely on `user_data` to find the corresponding context.
-
----
-
-## 9. Quick checklist before using user_data with SQEs
-
-- [ ] Use `io_uring_sqe_set_data()` to attach a valid pointer or context.
-- [ ] Ensure the attached pointer remains valid until completion.
-- [ ] Check `cqe->res` on completion before assuming success.
-- [ ] Call `io_uring_cqe_get_data(cqe)` to retrieve pointer and reclaim resources.
-- [ ] Call `io_uring_cqe_seen()` after processing the CQE.
-- [ ] Prefer pooling contexts/buffers for efficiency and predictable lifetimes.
-
----
-
-## 10. Summary
-
-`io_uring_cqe_get_data()` is a simple but essential utility for efficient, safe, and low-overhead request lifecycle management in high-rate network scanners. It provides a direct and reliable way to associate per-request state with completions, enabling buffer reuse and avoiding expensive global state management.
-
----
-
-# io_uring_cqe_seen()
-
-## 1. What `io_uring_cqe_seen()` does
-
-- Marks a completion queue entry (CQE) as consumed/seen by the application.
-- Advances the CQ head so the kernel and application can reuse that slot.
-- MUST be called after you finish processing a CQE; otherwise the same completion will be returned again.
-
-Prototype (conceptual):
-```c
-void io_uring_cqe_seen(struct io_uring *ring, struct io_uring_cqe *cqe);
-```
-
-Effect:
-- Advances the completion queue head pointer.
-- Frees the CQ slot for future completions.
-- Prevents repeatedly reading the same CQE.
-
----
-
-## 2. Why it's critical
-
-The CQ is a circular buffer of completions. When the kernel writes a CQE it remains at the head until the application acknowledges it. If you fail to call `io_uring_cqe_seen()` after processing:
-
-- The head doesn't advance.
-- Subsequent `io_uring_wait_cqe()` / `io_uring_peek_cqe()` calls will return the same CQE again.
-- Your event loop may repeatedly process the same completion leading to infinite loops or duplicate handling.
-
----
-
-## 3. Correct usage pattern
-
-Always follow this general sequence:
-
-1. Wait / peek for a completion
-2. Inspect the CQE (check `cqe->res`, get user data)
-3. Process result (log, free buffers, update state)
-4. Call `io_uring_cqe_seen(ring, cqe)`
-
-Example (blocking wait):
-```c
-struct io_uring_cqe *cqe;
-int ret = io_uring_wait_cqe(&ring, &cqe);
-if (ret == 0) {
-    // 1) inspect
-    void *ctx = io_uring_cqe_get_data(cqe);
-    int res = cqe->res;
-
-    // 2) handle result (check res, release buffer, etc.)
-    handle_completion(ctx, res);
-
-    // 3) acknowledge completion
-    io_uring_cqe_seen(&ring, cqe);
-}
-```
-
-Example (peek/poll loop):
-```c
-struct io_uring_cqe *cqe;
-int ret = io_uring_peek_cqe(&ring, &cqe);
-if (ret == 0) {
-    process(cqe);
-    io_uring_cqe_seen(&ring, cqe);
-}
-```
-
-Notes:
-- It is safe and recommended to read `cqe->res` and `user_data` before calling `io_uring_cqe_seen()`.
-- Call `io_uring_cqe_seen()` even for failed operations so the queue can progress.
-
----
-
-## 4. Visual representation (before / after)
-
-BEFORE processing:
-```
-Completion Queue: [CQE1][CQE2][CQE3][  ][  ][  ]
-                   ↑
-               Next to read
-```
-
-After io_uring_wait_cqe() returns CQE1:
-```
-You received: CQE1
-Queue still:   [CQE1][CQE2][CQE3][  ][  ][  ]
-               ↑
-           still points to CQE1
-```
-
-After io_uring_cqe_seen(ring, CQE1):
-```
-Queue now:     [  ][CQE2][CQE3][  ][  ][  ]
-                 ↑
-              now points to CQE2
-```
-
-Without `cqe_seen()` the head never advances and you will repeatedly see CQE1.
-
----
-
-## 5. Edge cases & best practices
-
-- Always call `io_uring_cqe_seen()` even on errors, timeouts, or when aborting a request — otherwise completions back up.
-- If you return early from the processing path (e.g., due to `terminate_flag`), still acknowledge the CQE or drain the ring.
-- Do not call `io_uring_cqe_seen()` on a CQE pointer that you didn't obtain from the ring — only acknowledge real completions.
-- For batched processing, it's fine to call `io_uring_cqe_seen()` as you handle each CQE; you do not need to wait to acknowledge multiple CQEs at once.
-- After calling `io_uring_cqe_seen()`, the `cqe` pointer should be considered invalid — do not access it afterward.
-
----
-
-## 6. Common pitfalls
-
-- Forgetting to call `io_uring_cqe_seen()` → repeated completions / infinite loops.
-- Calling `io_uring_cqe_seen()` before you read `cqe->res` or `user_data` → you may lose the information needed to process the completion.
-- Not acknowledging CQEs on shutdown or error paths → delayed resource reclamation and possible stalls.
-
----
-
-## 7. Quick checklist
-
-- [ ] Read `cqe->res` and any `user_data` before acknowledging.
-- [ ] Call `io_uring_cqe_seen(ring, cqe)` after handling each CQE.
-- [ ] Acknowledge CQEs in error/termination paths as well.
-- [ ] Do not access the `cqe` after calling `io_uring_cqe_seen()`.
-- [ ] Make sure loops that wait/peek for CQEs include termination checks so you can drain and acknowledge pending CQEs on shutdown.
-
----
-
-# io_uring_queue_exit()
-
- - Used to clean up and exit io_uring rings
- - Called in multiple locations for cleanup
-
-```      
-    Before exit:                  After exit:
-┌─────────────────┐            ┌─────────────────┐
-│  Your Program   │            │  Your Program   │
-│                 │            │                 │
-│  [SQ] ← Shared  │            │  Normal Memory  │
-│  [CQ] → Memory  │            │  (No more SQ/CQ)│
-│                 │            │                 │
-│  ring_fd: 42    │───exit()─▶│   ring_fd: -1    │
-│                 │            │                 │
-└─────────────────┘            └─────────────────┘
-        │                           │
-        Shared with Kernel          No longer shared
-```
-
-## what is ring_fd (ring File Discriptor) ?
-It is an notificaion path between user program and kernel
-
-        Analogy:
-          Scanner: "Hey Kernel, do these 100 packets" → Submit to SQ
-          Scanner: "Now I'll sleep until you're done" → sleep() or poll(ring_fd)
-          KERNEL: [Processes 100 packets...] → Finished!
-          KERNEL: Rings the ring_fd BELL! 🔔 (Sends notification)
-          Scanner: [Wakes up!] "Ah! ring_fd rang! Let me check results in CQ"
-
-                            
-## what  is pooling ?
-It is task frequent checker used by user program side.
-
-        Analogy:
-          Scanner: "Hey Kernel, do these 100 packets" → Submit to SQ
-          Scanner: [Check CQ] "Done? No..." 
-          Scanner: [Check CQ in 1ms] "Done? No..."
-          Scanner: [Check CQ in 1ms] "Done? YES!"
-          Scanner: Process results
-          Scanner never sleep! YOU constantly check!
-          due to checking frequently it is faster than (ring_fd) but waste cpu.
-
-                            
-## [NOTE]:
-  - scanner use pooling
-                        
-## step 1 (clean up process):
-  - kernel marks ring as closed
-  - no new operations accepted
-  - completes pending operations
-    
-## step 2 (free shared memory):
-  - unmaps the SQ/CQ ring buffers
-  - return memory to system
-
-## step 3 (close special file):
-  - closes the ring_fd file descriptor
-
-## Without cleanup (memory leak):
-  - Thread 1: Creates ring (10MB) → Exits (10MB leaked!)
-  - Thread 2: Creates ring (10MB) → Exits (10MB leaked!)
-  - Thread 3: Creates ring (10MB) → Exits (10MB leaked!)
-  - Scan 100 times → 1000MB LEAKED! 
-
-## With cleanup (no memory leak):
-  - Thread 1: Creates ring (10MB) → Exits → Frees (0MB)
-  - Thread 2: Creates ring (10MB) → Exits → Frees (0MB)
-  - Thread 3: Creates ring (10MB) → Exits → Frees (0MB)
-  - Scan 100 times → Clean every time! 
-
-## Memory areas freed
-```
-┌─────────────────────────────────────┐
-│ Before io_uring_queue_exit():       │
-│                                     │
-│ Your Virtual Memory Space:          │
-│ ┌─────────────────────────────────┐ │
-│ │ Your Code & Data                │ │
-│ ├─────────────────────────────────┤ │
-│ │ SQ Ring Buffer                  │ │ ← 64KB-4MB
-│ │ (Submission Queue)              │ │
-│ ├─────────────────────────────────┤ │
-| │ CQ Ring Buffer                  │ │ ← 64KB-4MB  
-│ │ (Completion Queue)              │ │
-│ └─────────────────────────────────┘ │
-│                                     │
-│ Kernel Resources:                   │
-│ • ring_fd file descriptor           │
-│ • Internal kernel structures        │
-│ • Polling thread (if SQPOLL used)   │
-│                                     │
-│ After io_uring_queue_exit():        │
-│ ┌─────────────────────────────────┐ │
-│ │ Your Code & Data                │ │
-│ │ (SQ/CQ GONE!)                   │ │
-│ └─────────────────────────────────┘ │
-└─────────────────────────────────────┘
-```
-
----
-
-# Important: not everything in shiv uses io_uring
-
-Everything above this point describes the io_uring-based raw-packet path (TCP/UDP port scan, ARP, and the newer ICMP/NDP/SYN discovery sweeps). shiv also has a second, completely separate network I/O engine — the `async_io::Reactor` (async_io.h / async_io.cpp) — used exclusively by the service/version-detection subsystem (`-sV`). It is **epoll-based, not io_uring-based**, and it's worth understanding why, since conflating the two is an easy mistake for anyone reading this codebase for the first time.
-
-Why version detection doesn't use io_uring:
-- The raw-packet path in this project builds its own IP/TCP headers and sends them over `SOCK_RAW`/`AF_PACKET` sockets — there's no kernel-side TCP state machine involved, so io_uring's `sendmsg`/`recvmsg` opcodes are a natural fit: fire a raw datagram, get a raw datagram back.
-- Version detection needs the opposite: a real connected TCP socket (so the kernel handles retransmission, ordering, and the 3-way handshake for you), and for HTTPS ports, a genuine OpenSSL client handshake on top of that socket. That's fundamentally a "drive a userspace protocol state machine across many non-blocking sockets" problem, which is exactly what `epoll` was designed for, and io_uring would only add complexity here (io_uring can drive `connect`/`send`/`recv` too, but this codebase's Reactor predates/doesn't use that, and OpenSSL's blocking-style API doesn't map onto io_uring opcodes without a lot of extra glue).
-
-What the Reactor looks like, in the same terms used above for io_uring:
+## 25. BPF packet filtering
+
+`GlobalRecvCtx` setup attaches a classic (cBPF) filter via `setsockopt(..., SOL_SOCKET,
+SO_ATTACH_FILTER, ...)` so **kernel-level pre-filtering** happens before a packet is even
+copied to userspace: the raw receive socket only wakes Shiv's io_uring receive path for
+packets that could plausibly be a scan reply. The compiled filter (seen in `scan.cpp`)
+extracts the IP header length, reads the TCP flags byte at the computed offset, and passes
+packets whose flags match SYN+ACK or carry RST/FIN, dropping everything else in-kernel:
 
 ```
-+-----------------------------------------------------------+
-|              async_io::Reactor (epoll-based)              |
-|                                                             |
-|  N worker threads, each owns one EpollShard:               |
-|    - one epoll_fd                                          |
-|    - a mutex-guarded map<fd, Operation>                    |
-|    - a multimap<deadline, fd> for per-stage timeouts        |
-|                                                             |
-|  submit(op) -> round-robins op onto one shard               |
-|  worker_loop(shard):                                        |
-|      epoll_wait(shard.epoll_fd, ..., next_wait_ms(shard))   |
-|      for each ready fd: advance(shard, op, events)          |
-|      sweep_timeouts(shard)   // expire anything overdue     |
-+-----------------------------------------------------------+
+BPF_LD  | BPF_B | BPF_ABS  → A = pkt[0]                  ; load first IP byte
+BPF_ALU | BPF_AND | BPF_K  → A &= 0x0f                    ; isolate IHL (words)
+BPF_ALU | BPF_LSH | BPF_K  → A <<= 2                       ; IHL → bytes
+BPF_MISC| BPF_TAX          → X = A                         ; X = IP header length
+BPF_LD  | BPF_B | BPF_IND  → A = pkt[X+13]                 ; load TCP flags byte
+BPF_JMP | BPF_JEQ | BPF_K  → == 0x12 (SYN+ACK) → PASS
+BPF_JMP | BPF_JSET | BPF_K → RST or FIN bit set → PASS
+BPF_RET | BPF_K            → otherwise, DROP
 ```
 
-Per-`Operation` state machine (this replaces the "SQE -> CQE" model above with a classic non-blocking state machine driven by repeated `epoll_wait` wakeups on the same fd):
-
-```
-CONNECTING --(connect() succeeds / EPOLLOUT fires with no SO_ERROR)--> [TLS_HANDSHAKE if TLS] --> SENDING --> RECV_FIRST --> RECV_IDLE --> DONE
-     |                                                                        |                     |              |               |
-     +-- EPOLLERR/EPOLLHUP/timeout --> finish(CONNECT_FAILED) ----------------+                     |              |               |
-                                        finish(TLS_FAILED) <------ SSL_ERROR_SSL/timeout ------------+              |               |
-                                        finish(SEND_FAILED) <----------------------------------------------------- -+               |
-                                        finish(SUCCESS/TIMEOUT) <---------------------------------------------------------------------+
-```
-
-Each stage transition calls `set_deadline()` (a `std::multimap<time_point, fd>` per shard, same shape as `EpollShard::mu`-guarded state) and re-arms the fd for `EPOLLIN` or `EPOLLOUT` via `arm()`, which does `epoll_ctl(EPOLL_CTL_ADD)` and falls back to `EPOLL_CTL_MOD` on `EEXIST`. `sweep_timeouts()` runs once per `worker_loop` iteration and expires anything whose deadline has passed, regardless of whether `epoll_wait` woke up for a different fd — this is the epoll equivalent of doc3's "tick" model for `io_uring_wait_cqe_timeout()`: `next_wait_ms()` computes the epoll timeout as "however long until the soonest deadline," so the shard wakes up in time to expire slow connections even with no socket activity at all.
-
-Adaptive connect-timeout (unique to this Reactor, no io_uring equivalent described above): each shard keeps the last 32 observed connect RTTs (`rtt_samples_ms_`, one `std::deque<int64_t>` per shard). Once at least 5 samples exist, a new connection's connect-stage deadline is `clamp(median(samples) * 4, floor_ms, fixed_timeout_ms)` instead of the flat configured timeout — the same "learn from recent RTTs" idea as `--set-rtt`/port-timeout adaptation in the raw scan path, just computed independently in this reactor.
-
-`run_blocking()` is the bridge back to synchronous-looking call sites (control.cpp's `capture_tcp`/`capture_ssl`): it wraps the caller's own `on_complete` callback with one that also signals a `OneShotSignal`, submits the `Operation` to `shared_reactor()`, and blocks on that signal — interruptibly, polling the global `terminate_flag` every 50ms via `wait_interruptible()` — so Ctrl-C during a version-detection probe doesn't hang the whole scan waiting on a dead connection.
-
-Takeaway for anyone extending this codebase: if you're adding a new raw-packet feature, look at scan.cpp/icmp_ping.hpp and everything above this section — io_uring is the right model. If you're adding something that needs a real TCP/TLS client connection, look at async_io.cpp instead — it is not, and should not become, another io_uring consumer; keep the two I/O engines separate rather than trying to unify them.
+A second, stricter filter variant (SYN+ACK exact match only) is also present for contexts
+that need to exclude RST/FIN traffic from the fast path.
 
 ---
 
-# Newer io_uring patterns (icmp_ping.hpp): a more modern example than the scanner code above
+## 26. RTT measurement & adaptive retry/timeout
 
-The original TCP/ARP scanning code in scan.cpp (documented throughout this file) predates a few io_uring usage patterns that the newer host-discovery engines in icmp_ping.hpp adopt. If you're writing new io_uring code in this project, icmp_ping.hpp is the better template to copy from. The differences, concretely:
+`RTTTracker` (`scan.hpp`) plus the global `CongestionTuneConfig` (`g_cong_tune`) implement
+a TCP-like adaptive-retransmission model:
 
-## 1. IORING_SETUP_SINGLE_ISSUER
+- **Per-port raw RTT sampling (software timestamping)** — each port's SYN-sent time and
+  matched-reply time produce a raw RTT sample per attempt (`PortState::rtt_measured`,
+  `syn_sent_time`).
 
-```c
-struct io_uring_params p{};
-p.flags = IORING_SETUP_SINGLE_ISSUER;
-io_uring_queue_init_params(depth, &ring, &p);
-```
+- **Per-target smoothed RTO estimation** — an EWMA of RTT (`ewma_rtt`) feeds a
+  Jacobson/Karels-style RTO formula: `base_rtt + n × rttvar`, where `n` is `--rto-mult`
+  (default 4). Extra fixed padding is added per retry stage: `--rto-pad1` (default 40ms,
+  1st retry) and `--rto-pad2` (default 100ms, 2nd+ retry).
 
-This tells the kernel that exactly one thread will ever call `io_uring_get_sqe`/`io_uring_submit` on this ring (true for every discovery sweep — each one runs start-to-finish on a single calling thread), which lets the kernel skip some internal locking it would otherwise need for the general multi-submitter case. `scan.cpp`'s older rings use plain `io_uring_queue_init(depth, &ring, 0)` with no such hint. Note this flag needs a reasonably recent kernel/liburing — if `io_uring_queue_init_params` fails where the older `io_uring_queue_init` would have succeeded, that flag is the first thing to check.
+- **Congestion-aware retry-delay tuning** — a live congestion ratio
+  (`g_congestion_ratio`, tracked globally) scales retry delay between a floor and
+  ceiling:
+  - `--retry-delay-min` (default 3ms) / `--retry-delay-max` (default 700ms): the delay
+    band.
+  - `--retry-delay-floor-div` (default 4): divisor applied to the learned RTT timeout to
+    derive the delay floor.
+  - `--cong-curve` (default 2.0): exponent shaping how aggressively delay ramps toward
+    the ceiling as congestion rises.
+  - `--cong-alpha-up` (default 0.5) / `--cong-alpha-down` (default 0.1): asymmetric EMA
+    smoothing weights: congestion is tracked to rise quickly but recover cautiously.
 
-## 2. Deliberate SQPOLL avoidance (contrast with --sqpoll)
-
-icmp_ping.hpp's comment is explicit about this trade-off: "We deliberately avoid SQPOLL (needs CAP_SYS_NICE) to stay least-privilege."
-
-This is the opposite default from the raw scan path's `--sqpoll` flag (see doc1.txt section 12): discovery sweeps always poll from userspace (no kernel SQPOLL thread), while the main TCP/UDP scan lets the operator opt into SQPOLL explicitly when they want to trade a dedicated kernel thread (and its extra privilege requirement) for eliminating the submit-side syscall. If you're deciding whether new code should default to SQPOLL or not, follow the icmp_ping.hpp precedent: default off, let the CLI opt in.
-
-## 3. Tagged user_data instead of raw pointers
-
-The scanner code above (`io_uring_sqe_set_data()`/`io_uring_cqe_get_data()`) stores a raw buffer pointer as `user_data`. icmp_ping.hpp instead packs a tag + index into the 64-bit `user_data` field:
-
-```c
-static constexpr uint64_t TAG_SEND_HI = 0x5300000000000000ULL;  // 'S'
-static constexpr uint64_t TAG_RECV_HI = 0x5200000000000000ULL;  // 'R'
-static constexpr uint64_t TAG_HI_MASK = 0xFF00000000000000ULL;
-
-io_uring_sqe_set_data64(sqe, TAG_SEND_HI | static_cast<uint64_t>(host_index));
-io_uring_sqe_set_data64(sqe, TAG_RECV_HI | static_cast<uint64_t>(recv_slot));
-
-// on completion:
-uint64_t ud = io_uring_cqe_get_data64(cqe);
-if ((ud & TAG_HI_MASK) == TAG_SEND_HI) { /* a send finished */ }
-else if ((ud & TAG_HI_MASK) == TAG_RECV_HI) { /* a receive finished */ }
-```
-
-Why this matters: a single CQ in these sweeps carries both send-completions and receive-completions (there's no separate send-ring/recv-ring split like the scanner's older ARP/TCP code). The tag in the top byte lets one drain loop cheaply route each CQE to the right handler without needing a second lookup table, while the low bits are just an array index (host index for sends, fixed receive-slot index for receives) rather than a pointer — cheaper to reason about and impossible to dangle.
-
-## 4. Batched draining with io_uring_peek_batch_cqe
-
-Instead of processing one CQE per `io_uring_wait_cqe_timeout()`/`peek_cqe()` call (the pattern shown throughout this document above), the discovery sweeps drain everything already sitting in the CQ in one pass each time they wake up:
-
-```c
-struct io_uring_cqe* cqe = nullptr;
-int ret = io_uring_wait_cqe_timeout(&ring, &cqe, &ts);
-if (ret < 0 || !cqe) continue;
-
-struct CqeInfo { uint64_t user_data; int32_t bytes; };
-std::array<CqeInfo, 32> batch{};
-size_t n = 0;
-batch[n++] = { io_uring_cqe_get_data64(cqe), cqe->res };
-io_uring_cqe_seen(&ring, cqe);
-
-struct io_uring_cqe* peeked[32];
-unsigned n_peeked = io_uring_peek_batch_cqe(&ring, peeked, 32);
-for (unsigned i = 0; i < n_peeked && n < batch.size(); ++i) {
-    batch[n++] = { io_uring_cqe_get_data64(peeked[i]), peeked[i]->res };
-    io_uring_cqe_seen(&ring, peeked[i]);
-}
-// ... now process the whole `batch` array at once, re-arming receive slots
-//     and setting a single `need_submit` flag, submitted once at the end.
-```
-
-This is strictly an efficiency refinement over the one-CQE-at-a-time pattern documented earlier in this file: `io_uring_wait_cqe_timeout()` blocks until the first completion is ready, then `io_uring_peek_batch_cqe()` grabs up to 32 more that may have piled up in the meantime — in one call, no per-CQE syscall — before the loop does a single `io_uring_submit()` for all the re-armed receive slots at once, rather than one submit per re-arm.
-
-## 5. Graceful ring shutdown: cancel-then-drain
-
-Where the scanner code above simply calls `io_uring_queue_exit()` at the end (see the "io_uring_queue_exit()" section earlier in this file), the discovery sweeps first actively cancel every outstanding receive before tearing the ring down:
-
-```c
-for (unsigned s = 0; s < RECV_SLOTS; ++s) {
-    struct io_uring_sqe* sqe = io_uring_get_sqe(&ring);
-    if (!sqe) break;
-    io_uring_prep_cancel64(sqe, TAG_RECV_HI | static_cast<uint64_t>(s), IORING_ASYNC_CANCEL_ANY);
-    io_uring_sqe_set_data64(sqe, 0);   // don't care about the CQE for the cancel itself
-}
-io_uring_submit(&ring);
-
-struct __kernel_timespec drain_ts{ 0, 30000000L };  // 30ms
-struct io_uring_cqe* cqe = nullptr;
-while (io_uring_wait_cqe_timeout(&ring, &cqe, &drain_ts) == 0 && cqe)
-    io_uring_cqe_seen(&ring, cqe);
-```
-
-`io_uring_prep_cancel64` targets a specific still-outstanding SQE by its `user_data` value (matched via `TAG_RECV_HI | slot`), asking the kernel to cancel it rather than letting it linger. This matters because a `RECVMSG` SQE that's still armed when `io_uring_queue_exit()` runs represents a kernel-side reference to a buffer this process is about to free — cancelling first, then draining whatever CQEs (including the cancellation acks) show up within a short bounded window, avoids relying on `queue_exit()` alone to clean up in-flight state. Any new ring shutdown path added to this project should follow this cancel-then-drain-then-exit sequence rather than calling `io_uring_queue_exit()` directly against a ring with outstanding receives.
-
-## 6. Per-operation context alignment
-
-```c
-struct alignas(64) SendCtx { struct icmphdr hdr; uint8_t pad[8]; sockaddr_in dst; iovec iov; msghdr msg; };
-struct alignas(64) RecvCtx { char buf[RECV_BUF_SIZE]; sockaddr_in src; char cmsg_buf[64]; iovec iov; msghdr msg; };
-```
-
-Both per-send and per-receive contexts are `alignas(64)` (a typical x86-64/ARM64 cache-line size) and heap-allocated as a contiguous array (`std::make_unique<SendCtx[]>(n)`), one per target host for sends and a small fixed pool for receives. The comment in the header is explicit about why: this "avoid[s] any cache-line tearing on concurrent kernel DMA" — since the kernel can read/write these buffers directly while the io_uring operation is in flight, keeping each one on its own cache line avoids false sharing between adjacent structs when multiple operations complete close together in time.
+- **RTT seeding** — `--set-rtt <ms|s>` (default 290ms) seeds the initial RTT estimate
+  before any real samples exist, so the very first batch of probes doesn't use an
+  arbitrarily long or short timeout.
 
 ---
 
-# Summary: which engine to use for new code
+## 27. Rate limiting (pacing)
 
-- Send/receive raw IP/TCP/UDP/ARP packets -> io_uring, the classic pattern documented throughout this file. Reference: scan.cpp.
-- Do a fast, single-issuer batched sweep (ping, NDP, SYN-probe style) -> io_uring with IORING_SETUP_SINGLE_ISSUER + tagged user_data + batched CQE draining. Reference: icmp_ping.hpp (this section).
-- Open a real connected TCP socket, optionally with TLS, and run a userspace protocol (HTTP, service banner probes, etc.) -> epoll via the existing async_io::Reactor; do not build a new io_uring path for this. Reference: async_io.cpp (this section).
-- Do a simple per-hop probe with a small, low-concurrency loop (traceroute-style) -> plain blocking-ish sendto/recvfrom + poll() is fine, io_uring's batching advantages don't matter at this scale. Reference: traceroute.cpp.
+`RateConfig`/`RateLimiterState` (`scan.hpp`), parsed by `parse_rate_config()`.
+
+- **Fixed packet rate** — `--rate TIME:MIN-MAX`, e.g. `--rate 500ms:300-500` (send 300–500 packets per 500ms window). `TIME` units: `ms`, `s`, `m`.
+
+- **Randomized rate range** — the `MIN-MAX` component of `--rate` itself randomizes the per-window packet count.
+
+- **Adaptive/dynamic rate bounds** — when `--rate` is *not* explicitly set, Shiv runs in its default adaptive mode, tunable via:
+  - `--rate-dyn-window <dur>` (default 200ms): adaptive window size.
+  - `--rate-dyn-min <n>` (default 20): floor packets/window under heavy congestion.
+  - `--rate-dyn-max <n>` (default 150): ceiling packets/window when healthy.
+  Combining `--rate-dyn-*` with an explicit `--rate` is **rejected at startup**: they're
+  mutually exclusive pacing modes.
+
+- **Per-packet jitter** — `--jitter [TIME]`: adds delay between individual packets. No
+  argument → random 0.9ms–7ms per packet; `TIME` accepts `50ms`, `2s`, `1m` for a fixed
+  delay.
+
+- **Inter-batch delay** — `--batch-delay [TIME | MIN-MAX]`: delay between batch
+  executions (default batch count: 14). No argument → random 10ms–60ms; a single value
+  fixes the delay; a `MIN-MAX` range randomizes within it (e.g. `--batch-delay
+  20ms-30ms`). Adaptive variant: `--batch-delay-dyn-min` (default 0) /
+  `--batch-delay-dyn-max` (default 800ms), mutually exclusive with an explicit
+  `--batch-delay` for the same reason as the rate-dyn/rate pairing above.
 
 ---
 
-# RAII, ownership, and clean termination patterns used throughout the codebase
+## 28. Bandwidth throttling
 
-Every raw OS resource in this project — socket fds, io_uring rings, dedicated threads — is wrapped in something with a destructor that releases it, rather than relying on an explicit cleanup call at the end of every function. This matters specifically because of `terminate_flag`: nearly every loop in the io_uring paths checks it and can exit early at almost any point, so cleanup code that only runs "at the bottom of the function" would be skipped constantly. RAII sidesteps that: the destructor runs regardless of *which* early-exit path was taken.
+`BandwidthConfig`/`BandwidthLimiterState` (`scan.hpp`), parsed by `parse_bandwidth_config()`.
 
-## Small scoped guards (function-local, single resource)
+- **Fixed byte-rate cap** — `--bandwidth TIME:BYTES`, e.g. `--bandwidth 1s:500000`
+  (500000 bytes/sec, raw number) or with size suffixes: `1s:500K` (500×1024 B/s),
+  `500ms:2M` (2×1024² bytes per 500ms window), `1s:1G` (1×1024³ B/s).
 
-The simplest pattern in the codebase is a tiny locally-defined struct whose only job is one resource's cleanup, constructed right where the resource is acquired:
+- **Randomized bandwidth range** — `BYTES` may be a `MIN-MAX` range, e.g. `--bandwidth 1s:9000-10000` (randomized 9000–10000 bytes/sec per window).
 
-```c
-int sock = socket(AF_INET, SOCK_DGRAM, 0);
-if (sock < 0) return 0;
-struct SocketGuard {
-    int fd;
-    ~SocketGuard() { if (fd >= 0) close(fd); }
-} guard{sock};
-// ... every return path below this line closes `sock` automatically ...
-```
+`BandwidthLimiterState::actual_bytes_sent` is tracked atomically against a
+per-window `window_target_bytes`, so the limiter reserves bytes ahead of a send rather
+than measuring purely after the fact.
 
-(`scan.cpp`, `get_local_ip()`.) Note this deliberately is *not* a general-purpose reusable RAII socket wrapper shared across the codebase — it's defined inline, scoped to the one function that needs it, because the codebase's convention is "make the guard as narrow as the resource's actual lifetime," not "build one FdGuard class and use it everywhere." You'll find several of these small function-local guard structs scattered through scan.cpp rather than one shared utility type.
+---
 
-A larger version of the same idea, used where multiple related resources need to be released together and in a specific order:
+## 29. Buffer pool & concurrency
 
-```c
-struct IcmpIdleRingGuard {
-    struct io_uring* r; bool ok;
-    GlobalRecvCtx* g_recv; uint32_t key;
-    bool key6_valid; IPv6Key key6;
-    ~IcmpIdleRingGuard() {
-        if (g_recv && key != 0)     g_recv->unregister_idle_ring(key);
-        if (g_recv && key6_valid)   g_recv->unregister_idle_ring6(key6);
-        if (ok) io_uring_queue_exit(r);
-    }
-} idle_ring_guard{&idle_ring, idle_ring_ok, g_recv, dest_ip_key,
-                   dest_ip_key6_valid, dest_ip_key6};
-```
+`PacketBufferPool` (`scan.hpp`) supplies packet-construction scratch buffers without
+per-packet heap allocation:
 
-(`scan.cpp`, `worker_thread()`.) The ordering inside the destructor matters here: the idle ring is *unregistered* from the shared `GlobalRecvCtx`'s lookup tables (under `idle_ring_mu`) before the ring itself is torn down with `io_uring_queue_exit()` — this avoids a narrow window where another thread could look up this ring by IP key and find it just as it's being destroyed.
+- **Thread-local packet buffer pool** — `thread_local` `slab`/`slab_start`/`slab_end`
+  plus a `thread_local moodycamel::ConcurrentQueue<char*> buffer_queue` give every
+  worker thread its own arena, avoiding cross-thread contention on the hot path.
 
-## Larger owning structs (rule-of-five, explicitly non-copyable)
+- **Lock-free concurrent queue** — buffers are handed out/returned via `moodycamel`'s
+  `ConcurrentQueue`/`BlockingConcurrentQueue` (`concurrentqueue.h`,
+  `blockingconcurrentqueue.h`), not a mutex-guarded free-list.
 
-For resources that live for the whole scan rather than one function call — the shared send/receive io_uring contexts — the codebase uses full owning structs with deleted copy operations:
+- **Bulk-dequeue batching** — buffers are acquired/released in the batch sizes the send
+  path already operates in, rather than one queue operation per packet.
 
-```c
-struct GlobalSendCtx {
-    int             sock  = -1;   // owned externally (main), do NOT close here
-    int             sock6 = -1;   // owned externally (main), do NOT close here
-    struct io_uring ring{};
-    bool            valid = false;
-    bool            sqpoll_active = false;
+- **Pool over-allocation tuning** — `--buf-peak <float>` (default 1.3, range 1.0–20.0)
+  controls `CongestionTuneConfig::buf_peak_factor`, the over-allocation headroom factor
+  the pool sizes itself to (`get_max_buffer_count()`), so short bursts above the steady
+  send rate don't stall on an empty pool.
 
-    GlobalSendCtx() = default;
-    ~GlobalSendCtx() { if (valid) io_uring_queue_exit(&ring); }
-    GlobalSendCtx(const GlobalSendCtx&)            = delete;
-    GlobalSendCtx& operator=(const GlobalSendCtx&) = delete;
-};
-```
+---
 
-```c
-struct GlobalRecvCtx {
-    int tcp_sock = -1, icmp_sock = -1, tcp6_sock = -1, icmpv6_sock = -1;
-    struct io_uring ring{};
-    std::thread       reader_thread;
-    std::atomic<bool> reader_started{false};
-    std::atomic<bool> reader_stop{false};
-    bool valid = false;
-    // ... plus per-target moodycamel queues, idle-ring registries, etc.
+## 30. Multi-threaded scan orchestration
 
-    ~GlobalRecvCtx() {
-        if (reader_started) {
-            reader_stop.store(true, std::memory_order_release);
-            if (reader_thread.joinable()) reader_thread.join();
-        }
-        if (valid) io_uring_queue_exit(&ring);
-        if (tcp_sock    >= 0) { close(tcp_sock);    tcp_sock    = -1; }
-        if (icmp_sock   >= 0) { close(icmp_sock);   icmp_sock   = -1; }
-        if (tcp6_sock   >= 0) { close(tcp6_sock);   tcp6_sock   = -1; }
-        if (icmpv6_sock >= 0) { close(icmpv6_sock); icmpv6_sock = -1; }
-    }
-    GlobalRecvCtx(const GlobalRecvCtx&)            = delete;
-    GlobalRecvCtx& operator=(const GlobalRecvCtx&) = delete;
-};
-```
+- **Per-host worker-thread pool** — `thread_worker()` (`handler.hpp`/`handler.cpp`) is
+  the per-thread entry point; each worker owns a slice of `(ips, hostnames, ports)` plus
+  a reference to the shared `PacketBufferPool`, io_uring send/receive sockets, and every
+  scan-configuration struct described elsewhere in this document (TCP/IP/fragmentation/
+  pacing/version-detection options are all threaded through a single call signature).
 
-Three things worth calling out about `GlobalRecvCtx`'s destructor specifically:
+- **Port batching** — `-b <size>` (default 250, range 1–10000) sets the max port batch
+  size; the full port list is split into batches of at most this size, evenly
+  distributed (auto-handles uneven remainders, so actual batch sizes may be slightly
+  smaller than the requested max rather than one oversized final batch).
 
-1. **Thread-join-before-ring-teardown ordering.** `GlobalRecvCtx` owns a dedicated `reader_thread` (the "single-reader-thread + per-target queue" design — one thread drains the shared receive ring and fans parsed packets out into per-target `moodycamel::ConcurrentQueue`s). The destructor signals that thread to stop (`reader_stop.store(true)`) and `join()`s it *before* calling `io_uring_queue_exit()` — tearing the ring down first would pull the rug out from under a thread that might still be mid-read against it.
-2. **`sock`/`sock6` in `GlobalSendCtx` are deliberately *not* closed here** — the comment is explicit that those fds are owned by `main()`, not this struct; only the io_uring ring itself is this struct's responsibility. This is a case where the codebase's RAII boundary is drawn narrower than "everything this struct touches" — worth noting if you're extending it, since it'd be an easy mistake to add a `close(sock)` here and cause a double-close against `main()`'s own cleanup.
-3. **Both structs delete their copy constructor/assignment** — this is a `std::unique_ptr`-only ownership model (both are constructed via `init_global_send_ctx()`/an equivalent for recv, which return `std::unique_ptr<GlobalSendCtx>`/`std::unique_ptr<GlobalRecvCtx>`) — the compiler statically prevents an accidental copy that would double-close the underlying ring/sockets when both copies' destructors ran.
+`global_worker_threads` (tracked via `track_worker_thread()`) keeps every spawned thread
+visible to the emergency-cleanup path (§33) so a signal during a multi-threaded scan can
+still join/stop every thread rather than orphaning them.
 
-## Manual "hard drain" on shutdown — cleaning up in-flight kernel state, not just handles
+---
 
-RAII destructors handle *handles* (fds, ring structures) — but an io_uring ring can also have **SQEs it doesn't own a completion for yet**, and those represent kernel-side references into buffers this process is about to free. Simply calling `io_uring_queue_exit()` against a ring with outstanding operations doesn't wait for them; the codebase instead drains explicitly before teardown wherever operations might still be in flight. Two examples, at different scales:
+## 31. Scan duration & CPU-time accounting
 
-**Fragmented-send hard drain** (`scan.cpp`, `send_tcp_packets()`), reached even when `terminate_flag` has already been set mid-scan:
-```c
-// Hard drain: reap remaining fragment CQEs even if terminate_flag set.
-while (in_flight > 0) {
-    struct io_uring_cqe* cqe = nullptr;
-    struct __kernel_timespec ts = { .tv_sec = 0, .tv_nsec = 200'000'000 };
-    int ret = io_uring_wait_cqe_timeout(send_ring, &cqe, &ts);
-    if (ret == -ETIME || ret == -EINTR || ret < 0) break;
-    if (!cqe) break;
-    char* buf = static_cast<char*>(io_uring_cqe_get_data(cqe));
-    io_uring_cqe_seen(send_ring, cqe);
-    in_flight--;
-    if (buf) pool.release(buf);
-}
-```
-This loop runs *unconditionally* once the main pipeline loop exits (whether it exited because every fragment was sent, or because `terminate_flag` cut it short) — the point is that `in_flight` SQEs were already submitted to the kernel; abandoning them without reaping their CQEs would both leak the associated pooled buffer (never `release()`d back to `PacketBufferPool`) and leave the ring in a state where `io_uring_queue_exit()` has to forcibly cancel operations it doesn't have accounted for. Bounding each wait to 200ms means a genuinely stuck completion can't hang shutdown forever, but a burst of fragments that complete within a few hundred milliseconds of each other still get reaped cleanly.
+- **Wall-clock scan duration** — measured around the scan's outer loop and reported via
+  `PrintOutputType::SCAN_TIMING` / `OVERALL_COMPLETION` in the summary output.
 
-**Discovery-sweep cancel-then-drain** (icmp_ping.hpp — see the "newer io_uring patterns" section above for the full code): rather than just waiting for outstanding receives to complete naturally, the discovery sweeps actively `io_uring_prep_cancel64()` every still-armed receive slot first, submit that batch of cancellations, then drain whatever CQEs (completions *and* cancellation acknowledgments) show up within a short bounded window (30ms) before calling `io_uring_queue_exit()`. This is the more thorough version of the same underlying concern as the fragment hard-drain above — the difference is that a discovery sweep's receive slots are *always-armed* (re-submitted after every completion, for the sweep's whole duration) rather than one-shot sends, so there's no natural point where they'd complete on their own; they have to be actively cancelled.
+- **Process CPU time** — sampled with `getrusage(RUSAGE_SELF, &ru)` at multiple
+  checkpoints (function entry/exit, per IPv6-path boundary, per-SYN-phase boundary) so
+  CPU time can be attributed to specific phases of the scan rather than only reported in
+  aggregate; surfaced via `PrintOutputType::CPU_TIME`.
 
-**The general rule this codebase follows, if you're adding a new io_uring consumer**: before calling `io_uring_queue_exit()`, either (a) know your outstanding-SQE count is provably zero, or (b) actively drain/cancel first. Relying on `queue_exit()` alone to clean up a ring with truly in-flight operations is the one pattern this project consistently avoids.
+---
 
-## Emergency cleanup (crash / fatal-signal path)
+## 32. RAII-based resource management / scoped cleanup
 
-Everything above handles *normal* shutdown (including `terminate_flag`-driven early exit, which is cooperative). For fatal signals that can't be handled cooperatively — SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE, SIGSYS — the RAII destructors described above won't necessarily run at all (a signal handler doesn't unwind the stack the way a normal return does). For that path, main.cpp keeps a separate, explicit global registry (`global_raw_sockets`, `global_uring_rings`, `global_worker_threads`, all guarded by `global_resources_mutex`) that every long-lived raw socket/ring/thread registers itself into at creation time; the fatal-signal handler calls `emergency_cleanup()`, which walks those global lists and force-closes/detaches everything it finds, before re-raising the signal's default handler. This is a deliberately separate, lower-level safety net from the RAII patterns above — RAII is the primary mechanism for the vast majority of shutdown paths (including Ctrl-C, since `SIGINT` just sets `terminate_flag` and lets the normal cooperative-shutdown/RAII path run), and `emergency_cleanup()` only exists to catch the much narrower case of an actual crash mid-scan. Note `SIGKILL` cannot be caught by any userspace handler at all — nothing in this project (or any other Linux program) can run cleanup code in response to it, which is why §20 of doc1.txt calls out `-G`'s `iptables` RST-blocking rule specifically as something that needs a manual check-and-clean-up if the process is ever killed with `SIGKILL`.
+`RAIIManager` (`scan.hpp`) is a generic, thread-safe cleanup registry used throughout the
+codebase instead of manual `close()`/`delete[]` calls scattered across error paths:
+
+- **Socket/ring/thread resource guards** — `track_resource()` (arbitrary
+  resource+deleter pair), `track_unique_ptr()` (adopts a `std::unique_ptr`'s ownership
+  into the manager), and `track_array<T>()` (array-delete variant) all register a
+  cleanup closure that runs, in reverse registration order, from `release_all()`.
+  `release_all()` is idempotent (`resources_released` atomic flag) and each cleanup
+  action's exceptions are individually caught and logged so one failing cleanup can't
+  abort the rest. `ScopedRAII` is a thin scope-guard wrapper that calls `release_all()`
+  on destruction: the actual RAII-scope idiom applied to `RAIIManager`.
+
+- **RST-block scope guard** — `RstBlockGuard` (§19) is the namespace-specific instance
+  of this same pattern: constructing it blocks outbound RSTs, destruction unblocks them,
+  covering every exit path (normal return, early return, exception) automatically.
+
+Global resource lists (`global_raw_sockets`, `global_uring_rings`, `global_worker_threads`,
+each behind `global_resources_mutex`) are the process-wide counterpart, tracked via
+`track_raw_socket()`/`track_uring_ring()`/`track_worker_thread()` so `emergency_cleanup()`
+(§33) has a complete inventory even outside any single `RAIIManager` instance's scope.
+
+---
+
+## 33. Signal handling & emergency cleanup
+
+`signal_handler()` / `emergency_cleanup()` (`handler.cpp`, declared in `scan.hpp`/
+`handler.hpp`):
+
+- **Graceful interrupt handling** — `SIGINT`/`SIGTERM` are caught and routed through the
+  same handler, setting `terminate_flag` so in-flight worker threads and the
+  send/receive loops can notice and wind down cleanly instead of being killed
+  mid-packet.
+
+- **Fatal-signal emergency cleanup** — `SIGSEGV`, `SIGABRT`, `SIGFPE`, `SIGBUS` are also
+  registered (with human-readable names mapped in a lookup table in `main.cpp`, e.g.
+  `{SIGINT, "SIGINT"}, {SIGSEGV, "SIGSEGV"}, ...`), routing to `emergency_cleanup()`
+  before the process dies, rather than leaving raw sockets, io_uring rings, or a split
+  namespace behind.
+
+- **Namespace/RST-rule teardown on crash** — `emergency_cleanup()` walks the global
+  resource lists (`global_raw_sockets`, `global_uring_rings`, `global_worker_threads`)
+  and also unwinds `--split` state: including the `RstBlockGuard`'s outbound-RST-block
+  rule: so a crash mid-scan doesn't leave the host's firewall/namespace state altered
+  after the process is gone.
+- Terminal state is restored too: `restore_terminal_echo()` resets terminal echo
+  (`g_orig_termios`/`g_termios_saved`) if Shiv had disabled it for interactive output.
+
+---
+
+## 34. Route/interface introspection (Netlink)
+
+`get_default_route()`, `autodetect_interface()` (`utils.cpp`), backed by `NETLINK_ROUTE`
+sockets rather than shelling out to `ip route`:
+
+- **Default route lookup** — `get_default_route(family, out_iface, out_gateway)` queries
+  the kernel's routing table over netlink for the default route for the given address
+  family (IPv4 or IPv6), returning both the outbound interface name and gateway address.
+
+- **Interface autodetection** — `autodetect_interface(local_ip)` picks the correct
+  outbound interface for a given local/target address when `--interface` isn't
+  specified, used throughout target resolution, ARP setup, and `-sn`/`-sn6` discovery.
+
+- **Target-locality assessment** — `assess_target_locality()` (`handler.hpp`) returns a
+  `TargetLocality` struct (`onlink`, `same_network_internal`, `via_virtual_interface`,
+  `corroborated`, `routed_iface`) combining the netlink route lookup with neighbor-cache
+  and conntrack corroboration (`neighbor_cache_has_entry`, `conntrack_has_entry`): with
+  a 3-second grace period post-namespace-split (`kConntrackGraceMs`) so a
+  freshly-entered `--split` namespace's still-empty conntrack table isn't misread as
+  "definitely off-link."
+
+---
+
+## 35. Static ARP entry management
+
+`arp_handler.cpp`/`arp_handler.hpp`:
+
+- **Add static entry** — `set_static_arp_entry(ifname, ip_bytes, mac)` installs a static
+  ARP table entry via `ioctl(SIOCSARP)`, used to make `--dst-mac`-style destination-MAC
+  overrides stick at the kernel level rather than only at the packet-construction level.
+
+- **Delete static entry** — `delete_static_arp_entry(ifname, ip_bytes)` removes the
+  entry afterward, keeping the host's ARP table clean once the scan (or a `--split`
+  namespace teardown) completes.
+
+---
+
+## 36. Local network diagnostics
+
+All in `utils.cpp`, reading directly from `/proc` and `/sys` rather than shelling out:
+
+- **Interface health assessment** — `assess_interface_health(ifname, out)` reads
+  `/sys/class/net/<if>/speed`, `/duplex`, and `/carrier` to report link speed (Mbps),
+  duplex mode, and carrier (link-up) state.
+
+- **Local firewall detection** — `detect_local_firewall_active()` checks
+  `/proc/net/ip_tables_names` (iptables rules present) and `/proc/net/nf_tables`
+  (nftables rules present) independently, returning both flags.
+
+- **NAT detection** — `detect_nat(primary_ip, likely_natted)` flags the host's own
+  primary IP as likely-NATted if it falls in RFC 1918 private space (`10.0.0.0/8`,
+  `172.16.0.0/12`, `192.168.0.0/16`).
+
+- **ICMP rate-limit inspection** — `get_icmp_ratelimit(ratelimit_ms, ratemask)` reads
+  `/proc/sys/net/ipv4/icmp_ratelimit` and `/icmp_ratemask`; when a nonzero rate limit is
+  detected, Shiv surfaces a `[note] local icmp_ratelimit=...` warning since it can
+  throttle Shiv's own outbound ICMP-dependent probes (discovery, traceroute).
+
+- **Conntrack table lookups** — `conntrack_has_entry(target_ip)` scans
+  `/proc/net/nf_conntrack` for an existing tracked connection to a target, used as
+  corroborating evidence for locality assessment (§34) and (implicitly) as a discovery
+  signal alongside the ARP/NDP neighbor cache.
+
+---
+
+## 37. Cloud/CDN/Tor IP-range provider lookup
+
+`utils.cpp` maintains sorted IPv4/IPv6 CIDR-range tables (`g_v4_ranges`, `g_v6_ranges`)
+loaded from provider-published range files:
+
+- **Target-IP-to-provider matching** — `lookup_ip_provider(ip, out_label)` does a
+  binary-search (`std::upper_bound`) lookup against the sorted range tables: O(log n)
+  per query rather than a linear CIDR scan: supporting both IPv4 (`uint32_t` address
+  space) and IPv6 (`unsigned __int128` address space via `ipv6_to_u128()`).
+
+- **Provider label annotation on the scan report** — a match annotates the target with a
+  human-readable label directly in scan output, e.g. `[Cloudflare Inc]`. Providers
+  loaded via `load_ip_range_databases()`: **AWS** (parsed from the AWS
+  `ip-ranges.json`-style service/region/CIDR format via `load_aws_range_file()`, so AWS
+  labels include the specific service and region, e.g. `"EC2 us-east-1"`),
+  **Cloudflare**, **Akamai Technologies**, **Microsoft Azure**, **DigitalOcean LLC**,
+  **Google LLC**, **Alibaba Cloud**, **Fastly Inc**, **Hetzner Online GmbH**, **The
+  Constant Company (Vultr)**, **Zscaler Inc**, **Googlebot Crawler**, **Linode/Akamai
+  Connected Cloud**, and **Tor Exit Node**. Range files are memory-mapped (`mmap` +
+  line-by-line scan via `for_each_line()`) rather than read into a `std::string`,
+  keeping load fast even for large provider range lists.
+
+---
+
+## 38. Output & result saving
+
+- **Console output rendering** — `print_output()` / `capture_output()` (`scan.hpp`)
+  route every category of scan output through a single `PrintOutputType` enum
+  (`PORT_RESULT`, `SCAN_HEADER`, `SCAN_SUMMARY`, `HOST_HEADER`, `PORT_TABLE_HEADER`,
+  `HOST_STATUS`, `MAC_ADDRESS`, `SCAN_TIMING`, `MULTI_IP_SEPARATOR`, `THREAD_SUMMARY`,
+  `OVERALL_HEADER`, `DOWN_HOSTS_SUMMARY`, `OVERALL_COMPLETION`, `INTERRUPTION_MESSAGE`,
+  `RTT_INFO`, `CPU_TIME`, and more) so console rendering and file/string capture share
+  one formatting path: `capture_output()` returns the same content `print_output()`
+  would print, letting the file-writer reuse it without duplicating format strings.
+
+- **File output saving** — `-o <file>.txt` sets `config.output_file`;
+  `save_scan_results()` (`handler.hpp`) writes the accumulated `std::vector<RecPross>`
+  results (plus an optional raw captured log) to plain text.
+
+- **Grepable target list output** — `--grep` prints a plain, copy-friendly target list
+  at the end of the scan via `print_grepable_output()`, with an `ip_only` mode for a
+  bare address list versus a fuller per-host line.
+
+---
+
+## 39. Port/service list parsing
+
+`utils.cpp`:
+
+- **Port list/range parsing** — `parse_ports(port_spec)` (used by both `-p` and
+  `--exclude-ports`) accepts comma-separated singles and `start-end` ranges in one spec
+  string (e.g. `22,80,443,8000-8100`), validates each value/range against 1–65535,
+  de-duplicates, and returns a sorted `std::vector<int>`. Malformed tokens are reported
+  individually (out-of-range start/end, inverted range, non-numeric) without aborting
+  the rest of the spec.
+
+- **Port file parsing** — `read_ports_from_file(filename)` reads a plain-text file of
+  ports (one-per-line style), mmap-backed like the provider range-file loader, as an
+  alternative to specifying `-p` inline.
+
+- **Service name/port/protocol mapping** — `read_services_from_file()` loads a
+  port→service-name table from `/usr/share/shiv/services` (Shiv's own copy rather than a
+  dependency on the system's `/etc/services`), returning an
+  `std::unordered_map<uint16_t, std::string>`. Looked up per open port during result
+  printing (`service_map.count(port) ? service_map.at(port) : "unknown"`) to annotate
+  results with a service name even when `-sV` active fingerprinting isn't run.
+
+---
+
+## 40. MAC vendor lookup
+
+`load_mac_vendors(filename)` / `get_mac_vendor(mac_address)` (`handler.cpp`), loaded once
+at startup from `/usr/share/shiv/mac-vendors.txt` into
+`std::unordered_map<std::string, std::string> mac_vendor_map` (pre-sized with `.reserve(35000)`
+for the full OUI list). `get_mac_vendor()` extracts the 6-character OUI prefix from a MAC
+address string and looks it up directly; results annotate host-discovery and scan output
+next to the resolved MAC address (with a special-cased `"ME"` label when the MAC belongs
+to Shiv's own scanning host rather than the target).
