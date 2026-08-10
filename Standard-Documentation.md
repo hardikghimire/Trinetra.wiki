@@ -175,9 +175,8 @@ value ranges below are taken directly from `main.cpp`'s option table and `handle
 36. [Local network diagnostics](#36-local-network-diagnostics)
     - [36.1 Interface health assessment](#36-local-network-diagnostics)
     - [36.2 Local firewall detection](#36-local-network-diagnostics)
-    - [36.3 NAT detection](#36-local-network-diagnostics)
-    - [36.4 ICMP rate-limit inspection](#36-local-network-diagnostics)
-    - [36.5 Conntrack table lookups](#36-local-network-diagnostics)
+    - [36.3 ICMP rate-limit inspection](#36-local-network-diagnostics)
+    - [36.4 Conntrack table lookups](#36-local-network-diagnostics)
 37. [Cloud/CDN/Tor IP-range provider lookup](#37-cloudcdntor-ip-range-provider-lookup)
     - [37.1 Target-IP-to-provider matching](#37-cloudcdntor-ip-range-provider-lookup)
     - [37.2 Provider label annotation on the scan report](#37-cloudcdntor-ip-range-provider-lookup)
@@ -1015,10 +1014,12 @@ per-packet heap allocation:
   scan-configuration struct described elsewhere in this document (TCP/IP/fragmentation/
   pacing/version-detection options are all threaded through a single call signature).
 
-- **Port batching** — `-b <size>` (default 250, range 1–10000) sets the max port batch
+- **Port batching** — `-b <size>` (default 500, range 1–65535) sets the max port batch
   size; the full port list is split into batches of at most this size, evenly
   distributed (auto-handles uneven remainders, so actual batch sizes may be slightly
-  smaller than the requested max rather than one oversized final batch).
+  smaller than the requested max rather than one oversized final batch). An explicitly
+  passed `-b` value greater than the total number of ports being scanned is rejected at
+  startup rather than silently clamped.
 
 `global_worker_threads` (tracked via `track_worker_thread()`) keeps every spawned thread
 visible to the emergency-cleanup path (§33) so a signal during a multi-threaded scan can
@@ -1145,10 +1146,6 @@ All in `utils.cpp`, reading directly from `/proc` and `/sys` rather than shellin
 - **Local firewall detection** — `detect_local_firewall_active()` checks
   `/proc/net/ip_tables_names` (iptables rules present) and `/proc/net/nf_tables`
   (nftables rules present) independently, returning both flags.
-
-- **NAT detection** — `detect_nat(primary_ip, likely_natted)` flags the host's own
-  primary IP as likely-NATted if it falls in RFC 1918 private space (`10.0.0.0/8`,
-  `172.16.0.0/12`, `192.168.0.0/16`).
 
 - **ICMP rate-limit inspection** — `get_icmp_ratelimit(ratelimit_ms, ratemask)` reads
   `/proc/sys/net/ipv4/icmp_ratelimit` and `/icmp_ratemask`; when a nonzero rate limit is
