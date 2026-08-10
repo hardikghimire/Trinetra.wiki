@@ -1,3 +1,5 @@
+# Shiv: Feature Documentation
+
 Shiv is a C++ raw-socket network scanner built around a custom `io_uring` send/receive
 engine, a full Ethernet/IP/TCP/IPv6 header-manipulation stack, an async HTTP/TLS
 service-fingerprinting subsystem, and a Linux-namespace traffic-isolation mode. This
@@ -131,7 +133,7 @@ value ranges below are taken directly from `main.cpp`'s option table and `handle
     - [24.5 Fallback send path if io_uring is unavailable](#24-io_uring-ring-management)
 25. [BPF packet filtering](#25-bpf-packet-filtering)
 26. [RTT measurement & adaptive retry/timeout](#26-rtt-measurement--adaptive-retrytimeout)
-    - [26.1 Per-port raw RTT sampling (software timestamping)](#26-rtt-measurement--adaptive-retrytimeout)
+    - [26.1 Per-port raw RTT sampling (kernel software timestamping, TX + RX)](#26-rtt-measurement--adaptive-retrytimeout)
     - [26.2 Per-target smoothed RTO estimation](#26-rtt-measurement--adaptive-retrytimeout)
     - [26.3 Congestion-aware retry-delay tuning](#26-rtt-measurement--adaptive-retrytimeout)
     - [26.4 RTT seeding](#26-rtt-measurement--adaptive-retrytimeout)
@@ -155,6 +157,7 @@ value ranges below are taken directly from `main.cpp`'s option table and `handle
 31. [Scan duration & CPU-time accounting](#31-scan-duration--cpu-time-accounting)
     - [31.1 Wall-clock scan duration](#31-scan-duration--cpu-time-accounting)
     - [31.2 Process CPU time](#31-scan-duration--cpu-time-accounting)
+    - [31.3 Per-host packets-sent count](#31-scan-duration--cpu-time-accounting)
 32. [RAII-based resource management / scoped cleanup](#32-raii-based-resource-management--scoped-cleanup)
     - [32.1 Socket/ring/thread resource guards](#32-raii-based-resource-management--scoped-cleanup)
     - [32.2 RST-block scope guard](#32-raii-based-resource-management--scoped-cleanup)
@@ -187,6 +190,15 @@ value ranges below are taken directly from `main.cpp`'s option table and `handle
     - [39.2 Port file parsing](#39-portservice-list-parsing)
     - [39.3 Service name/port/protocol mapping](#39-portservice-list-parsing)
 40. [MAC vendor lookup](#40-mac-vendor-lookup)
+41. [DNS enumeration (--enum dns)](#41-dns-enumeration---enum-dns)
+    - [41.1 Active phase](#41-dns-enumeration---enum-dns)
+    - [41.2 Passive phase](#41-dns-enumeration---enum-dns)
+    - [41.3 Shared async DNS query engine](#41-dns-enumeration---enum-dns)
+    - [41.4 Options, defaults & custom-resolver interaction](#41-dns-enumeration---enum-dns)
+    - [41.5 Output & JSON export](#41-dns-enumeration---enum-dns)
+42. [Send-path packet-loss / drop detection](#42-send-path-packet-loss--drop-detection)
+    - [42.1 Loss checkpoints](#42-send-path-packet-loss--drop-detection)
+    - [42.2 Incident report](#42-send-path-packet-loss--drop-detection)
 
 ---
 
@@ -878,9 +890,32 @@ that need to exclude RST/FIN traffic from the fast path.
 `RTTTracker` (`scan.hpp`) plus the global `CongestionTuneConfig` (`g_cong_tune`) implement
 a TCP-like adaptive-retransmission model:
 
-- **Per-port raw RTT sampling (software timestamping)** — each port's SYN-sent time and
-  matched-reply time produce a raw RTT sample per attempt (`PortState::rtt_measured`,
-  `syn_sent_time`).
+- **Per-port raw RTT sampling (kernel software timestamping, TX + RX)** — RTT is the
+  difference between a kernel-supplied *receive* timestamp and a kernel-supplied *send*
+  timestamp, not a pair of userspace `syn_sent_time`-style clock reads (`syn_sent_time`
+  itself is only used to stamp follow-up ACK/FIN packets and retry bookkeeping, not the
+  RTT calculation):
+  - **TX** — the send socket enables `SO_TIMESTAMPING` with `SOF_TIMESTAMPING_TX_SOFTWARE
+    | SOF_TIMESTAMPING_SOFTWARE | SOF_TIMESTAMPING_OPT_ID` (`GlobalSendCtx` setup,
+    `scan.cpp`). The timestamp isn't read at send-call time; it's harvested
+    asynchronously afterward from the socket's error queue
+    (`drain_tx_errqueue()`: `MSG_ERRQUEUE` + `SCM_TIMESTAMPING`, reading the software
+    slot `scm_timestamping::ts[0]`) and cached per-port in `tx_ts_table`/
+    `tx_ts_precise`. Only `SOF_TIMESTAMPING_SOFTWARE` is requested — `RAW_HARDWARE`/
+    `TX_HARDWARE` are not — so this is a kernel-stack timestamp taken close to the
+    actual wire send, not NIC hardware timestamping.
+  - **RX** — the receive socket enables the plain (non-`TIMESTAMPING`) `SO_TIMESTAMP`
+    option; the resulting `SCM_TIMESTAMP` ancillary data is read per packet into
+    `pkt.kernel_rx_us`. Same category (kernel software timestamp, not hardware).
+  - **Sample computation** — when a SYN|ACK/RST reply arrives, if no precise kernel TX
+    timestamp has landed yet for that port, one last non-blocking drain of the TX error
+    queue is attempted before giving up on a sample for that reply
+    (`tx_ts_precise[didx]` gate). If a precise TX timestamp *is* available, RTT is
+    `kernel_rx_us − kernel_tx_us`; if the kernel RX timestamp specifically is missing,
+    the RX side alone falls back to userspace `std::chrono::steady_clock::now()`. A
+    reply with no precise TX timestamp available contributes no RTT sample at all for
+    that attempt — the port state is still resolved, just without updating
+    `PortState::rtt_measured`/`ewma_rtt`.
 
 - **Per-target smoothed RTO estimation** — an EWMA of RTT (`ewma_rtt`) feeds a
   Jacobson/Karels-style RTO formula: `base_rtt + n × rttvar`, where `n` is `--rto-mult`
@@ -1000,6 +1035,14 @@ still join/stop every thread rather than orphaning them.
   checkpoints (function entry/exit, per IPv6-path boundary, per-SYN-phase boundary) so
   CPU time can be attributed to specific phases of the scan rather than only reported in
   aggregate; surfaced via `PrintOutputType::CPU_TIME`.
+
+- **Per-host packets-sent count** — every successful `send_tcp_packets()` call adds its
+  return value to a thread-local `local_packets_sent` atomic (`scan.cpp`); each port
+  batch's total lands in `RecPross::packets_sent`, and multi-batch scans accumulate it
+  into the overall `result.packets_sent` the same way `learned_rtt_ms` and the loss
+  counters (§42) are folded across batches. Printed as `Packets sent   : <n>` directly
+  beneath the per-host reason/warning block, so the on-wire attempt volume for a host is
+  visible next to *why* a port was scored the way it was, not just the final state.
 
 ---
 
@@ -1197,3 +1240,142 @@ for the full OUI list). `get_mac_vendor()` extracts the 6-character OUI prefix f
 address string and looks it up directly; results annotate host-discovery and scan output
 next to the resolved MAC address (with a special-cased `"ME"` label when the MAC belongs
 to Shiv's own scanning host rather than the target).
+
+---
+
+## 41. DNS enumeration (--enum dns)
+
+`dns_enum.hpp`/`dns_enum.cpp`. Triggered as one module of the existing `--enum` flag —
+`--enum dns` (combinable: `--enum shodan,dns` / `--enum shodan,dns,trail:<key>`) — and
+requires a domain-name target rather than a raw IP (`run_dns_enum_step()` in `main.cpp`
+bails with a warning if `ip_to_domain_map` is empty). `DnsEnumOptions` has every toggle
+default-on, so a bare `--enum dns` runs the full active + passive sweep in one shot; the
+two exceptions enabled explicitly by `run_dns_enum_step()` are `ptr_sweep_prefix` (a
+whole-/24 PTR sweep, opt-in upstream since it's a couple hundred extra queries per host)
+and `google_dork` (enabled only when `GOOGLE_CSE_API_KEY`/`GOOGLE_CSE_CX` are present in
+the environment, since it needs credentials that can't be hardcoded).
+
+- **Active phase** — direct queries against the target's resolvers, all fired as one
+  concurrent wave through the shared async DNS engine (§41.3) instead of serial round
+  trips:
+  - Full record-type sweep (A/AAAA/NS/MX/TXT/SOA/CAA/SRV/TLSA/DNSKEY/DS/RRSIG/NSEC/NSEC3/…,
+    `DnsRRType`).
+  - Zone-transfer (AXFR) attempts against every discovered NS host (`attempt_axfr`,
+    `ZoneTransferAttempt` records success/failure/records-pulled/error per NS).
+  - Wildcard-aware subdomain brute force (`wordlist_file`, falls back to a built-in
+    list), with wildcard detection (`wildcard_dns`/`wildcard_ip_sample`) so
+    wildcard-matching hits are filtered unless `skip_wildcard_filter` is set.
+  - Wordlist mutation (`mutate_wordlist`, altdns/gotator-style): once real subdomains are
+    known from brute force + passive sources, generates env/number/hyphen permutations
+    and re-resolves them, capped at `mutation_max_candidates` (default 2000) candidates.
+  - DNSSEC presence checking (`DnssecPosture`: DNSKEY/DS/RRSIG presence, key count) plus
+    NSEC zone walking (`nsec_walk`, capped at `nsec_walk_max_steps`) to harvest owner
+    names from the chain's bitmap gaps.
+  - Email-security record collection: SPF, DMARC, BIMI, MTA-STS (both the DNS record and
+    the HTTPS-fetched policy body), TLS-RPT, and DKIM selector probing (built-in selector
+    list plus `extra_dkim_selectors`) — all captured in `EmailSecurityPosture`.
+  - SRV (`query_srv`) and TLSA (`query_tlsa`, tunable `tlsa_ports`, default `{443, 25}`)
+    discovery.
+  - CNAME-chain subdomain-takeover fingerprinting (`check_takeovers`): each
+    `TakeoverFinding` records the CNAME chain, the matched dangling-service pattern (S3,
+    GitHub Pages, Heroku, Azure, Netlify, …), and whether an HTTP fingerprint against the
+    still-live orphaned endpoint confirmed it (`http_confirmed`/`fingerprint_snippet`).
+  - Reverse PTR sweep: every discovered IP (`ptr_sweep_self`) and, when
+    `ptr_sweep_prefix` is on, the whole `/24` each IP sits in plus any sibling-ASN
+    prefixes found during the passive phase — capped at `ptr_sweep_max_hosts` (default
+    256).
+
+- **Passive phase** — no packets sent to the target's own nameservers; pulls from
+  third-party datasets to widen the picture beyond what active probing can safely or
+  legally reach:
+  - crt.sh + Certspotter Certificate Transparency logs (`query_crtsh`/`query_certspotter`).
+  - Wayback Machine CDX index, sampled and capped at `wayback_sample_cap` (default 50)
+    rather than dumping the full archive (`query_wayback`).
+  - RDAP for WHOIS (`query_rdap` → `WhoisRdapInfo`: registrar, created/updated/expires,
+    statuses, nameservers).
+  - Team Cymru bulk whois for ASN/BGP per resolved IP (`query_asn` → `AsnInfo`), plus
+    bgpview.io for same-ASN sibling prefixes (`query_bgp_siblings` → `BgpSiblingPrefix`,
+    feeds the prefix PTR sweep above).
+  - hackertarget.com, rapiddns.io, and AlienVault OTX passive-DNS aggregators
+    (`query_hackertarget`/`query_rapiddns`/`query_otx`), plus urlscan.io
+    (`query_urlscan`).
+  - Optional Google Custom Search JSON API dorking (`google_dork`, off by default —
+    needs a free-tier key+cx from programmablesearchengine.google.com; Shiv does not
+    scrape google.com directly, since that violates Google's ToS and gets banned fast).
+    Each dork query's outcome is tracked individually in `DorkQueryStatus`
+    (`http_status`, `blocked`, `block_reason`, `result_count`) so a 429/CAPTCHA/quota
+    problem shows up in the report instead of silently returning zero hits, capped at
+    `dork_max_queries_per_run` (default 12) to protect API quota. `extra_dork_templates`
+    lets the built-in query set be extended with `{domain}`-substituted templates.
+  - Every passive source's pass/fail is tracked generically in
+    `PassiveSourceStatus` (`ok`, `rate_limited`, `detail`, `items_found`), so a ban or
+    schema change on any one source is visible rather than just contributing zero hosts
+    silently.
+
+- **Shared async DNS query engine** — `dns_query_batch()` fires many `(qname, qtype)`
+  lookups (`AsyncDnsJob`) concurrently over a small reused socket pool
+  (`active_concurrency`, default 300 in-flight) instead of one blocking round trip per
+  lookup; it's the engine behind the apex sweep, DNSSEC checks, DKIM selector scan,
+  SRV/TLSA discovery, AXFR-NS resolution, PTR sweep, and subdomain brute force (including
+  mutated wordlist entries) — replacing what used to be dozens of serial
+  `dns_query_generic()` calls. `use_edns0` (default on) advertises a 4096B UDP payload to
+  cut TCP fallbacks; brute-force-specific concurrency is tuned separately via
+  `brute_concurrency` (default 200).
+
+- **Options, defaults & custom-resolver interaction** — `--dns-servers` /
+  `--dns-servers-tls` (handler.hpp's `g_dns_servers`/`g_dns_tls_servers` globals) apply to
+  `--enum dns` for server selection, but asymmetrically: `active_server_list()` uses
+  `g_dns_servers` when set (falling back to `/etc/resolv.conf`, and then to
+  `1.1.1.1`/`8.8.8.8` if that's empty too), while `g_dns_tls_servers` (DoT) is
+  deliberately **not** reused — the active phase's generic multi-type queries go out over
+  plain UDP/TCP:53 by design, the same as every other DNS enumeration tool; DoT stays
+  scoped to normal host resolution. Per-query `timeout_ms`/`retries` (defaults 2000ms/2)
+  and separate passive-source tuning (`passive_timeout_ms` default 6000ms,
+  `passive_concurrency` default 8 concurrent curl handles) are configured independently.
+
+- **Output & JSON export** — `print_dns_enum_result()` renders a colorized console report
+  (same `color::` palette as the rest of Shiv's output) covering every field above;
+  `save_dns_enum_result()` writes the full result — including the uncapped host map — to
+  JSON when `save_json_file` is set, for downstream tooling rather than console-only
+  consumption.
+
+---
+
+## 42. Send-path packet-loss / drop detection
+
+`RecPross`'s `loss_buffer_pool` / `loss_sq_abandoned` / `loss_kernel_reject` fields
+(`scan.hpp`) track *why* an intended packet never made it onto the wire, distinguishing
+send-side drops from the normal no-reply/RTT-timeout signal already covered in §26 — a
+port that never got a probe out isn't the same failure mode as one that got probed and
+never answered.
+
+- **Loss checkpoints** — three independent atomic counters
+  (`pool_loss`/`sq_loss`/`send_fail_loss` in `scan.cpp`), each incremented at the send
+  path stage where the drop actually happens:
+  - **BufferPool** — `pool.acquire()` returns null (the thread-local
+    `PacketBufferPool`, §29, is exhausted); the packet is dropped *before* it's even
+    built, and every remaining packet in that batch is counted as lost too since the
+    batch call aborts (`pool_loss_out->fetch_add(num_packets, ...)`).
+  - **SQ** (submission-queue backpressure) — packets abandoned when the io_uring
+    submission queue is full and can't accept more entries, tracked per fragmentation
+    path (`sq_loss_out->fetch_add(abandoned, ...)` / `frag_abandoned`) as well as the
+    non-fragmented send path.
+  - **KernelReject** — the underlying `sendmsg()` call itself fails/is rejected by the
+    kernel, incremented per failed call rather than per batch.
+  Each counter is a thread-local `std::atomic<size_t>` rolled up into
+  `result.loss_buffer_pool`/`loss_sq_abandoned`/`loss_kernel_reject` at the end of a port
+  batch (`scan.cpp` ~L4293), then summed across every batch of a multi-batch scan the
+  same way `packets_sent` (§31.3) and `learned_rtt_ms` are.
+
+- **Incident report** — when `total_loss = loss_buffer_pool + loss_sq_abandoned +
+  loss_kernel_reject` is nonzero for a host, `handler.cpp` prints an `Incident` block
+  beneath the per-host summary, one line per checkpoint that actually saw loss:
+  ```
+  Incident
+    -> CheckPoint  : BufferPool   | Reason : pool exhausted        | Packet Loss : <n>
+    -> CheckPoint  : SQ           | Reason : SQ full / backpressure | Packet Loss : <n>
+    -> CheckPoint  : KernelReject | Reason : sendmsg rejected       | Packet Loss : <n>
+  ```
+  A zero-loss checkpoint is omitted rather than printed as `0`, so the block only ever
+  names the stage(s) that actually dropped something — a scan with no send-path drops
+  prints no `Incident` block at all.
