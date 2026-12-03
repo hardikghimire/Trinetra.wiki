@@ -5,16 +5,7 @@ engine, a full Ethernet/IP/TCP/UDP/IPv6 header-manipulation stack, an async HTTP
 service-fingerprinting subsystem, passive and active LAN analysis tools, and a
 Linux-namespace traffic-isolation mode. This document is an implementation-grounded
 reference for every feature area in the codebase, organized to match the project's
-feature map. Flag names, defaults, and value ranges are taken from the option table in
-`parser.cpp`, the help text in `handler.cpp`'s `print_full_help()`, and the structures in
-`scan.hpp` / `scan.cpp`, not paraphrased from memory.
-
-> **Revision note.** This revision replaces the previous documentation. Sections 1–42 keep
-> their original numbers (so existing cross-references still work) and were updated in
-> place; sections 43–59 are new. The [Changelog](#changelog-since-the-previous-documentation)
-> near the end lists every feature that was added, changed, or removed, and the
-> [Resolved Inconsistencies](#resolved-inconsistencies-and-remaining-notes) section lists the help-text/parser
-> disagreements that were found and how each was resolved.
+feature map.
 
 ---
 
