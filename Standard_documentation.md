@@ -70,9 +70,6 @@ feature map.
 57. [Built-in help system](#57-built-in-help-system)
 58. [Command-line grammar & validation rules](#58-command-line-grammar--validation-rules)
 59. [Engine internals and safeguards](#59-engine-internals-and-safeguards)
-- [Changelog since the previous documentation](#changelog-since-the-previous-documentation)
-- [Resolved inconsistencies and remaining notes](#resolved-inconsistencies-and-remaining-notes)
-- [Appendix A: Complete option index](#appendix-a-complete-option-index)
 
 ---
 
